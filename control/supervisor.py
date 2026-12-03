@@ -97,7 +97,7 @@ class SpecBuilder:
         provision = Provision(
             account=account,
             env_block=managed.env_block(user.llm_key, file_env),
-            home_patch=managed.policy_text(),
+            home_patch=managed.policy_text(cfg),
             dsh=dsh,
             env=tuple(sorted(env.items())),
             recovery=recovery,

@@ -130,7 +130,7 @@ export function passwordPage(user: string, error?: string): string {
   return layout(
     'Change password · DeepSeek Harness',
     `<h1>Change password</h1>
-<p class="muted">This is the password of your account <b>${escapeHtml(user)}</b> on this machine, for signing in here and to the shell alike.</p>
+<p class="muted">This is the password <b>${escapeHtml(user)}</b> signs in here with. At least 8 characters, and not your user name.</p>
 ${message}<form method="post" action="/account/password">
 <label for="current">Current password</label>
 <input id="current" name="current" type="password" autocomplete="current-password" required autofocus>

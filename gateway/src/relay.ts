@@ -1,9 +1,15 @@
 // LLM relay: an OpenAI-compatible endpoint on loopback that every user's dsh
 // talks to. It authenticates the caller by their per-user relay key, swaps in
 // the real upstream key, and streams the upstream response back.
+//
+// /v1/* goes to the [llm] service, when configured. /codex/v1/responses, when [codex] is
+// configured, goes to the Codex backend as the shared ChatGPT sign-in (codex.ts).
+// /deepseek/v1/tools/{search,fetch}, when [deepseek] is configured, go to DeepSeek's
+// Search and Fetch APIs with the site's key; nothing else of DeepSeek's API is reachable.
 
-import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
+import { request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http'
 import { request as httpsRequest } from 'node:https'
+import { adaptRequest, CodexError, CodexEvents, codexHeaders, type CodexAuth, type CodexCredential } from './codex.ts'
 import type { Logger } from './log.ts'
 import { forwardHeaders } from './proxy.ts'
 import type { StateSource } from './state.ts'
@@ -36,12 +42,40 @@ function jsonError(res: ServerResponse, status: number, message: string, type: s
   res.end(body)
 }
 
+const CODEX_PREFIX = '/codex'
+const DEEPSEEK_TOOLS = new Set(['/deepseek/v1/tools/search', '/deepseek/v1/tools/fetch'])
+/** The largest request body the Codex route buffers (to rewrite it): images make them big. */
+const MAX_CODEX_BODY = 64 * 1024 * 1024
+
+function readBody(req: IncomingMessage, limit: number): Promise<Buffer | undefined> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size <= limit) chunks.push(chunk)
+    })
+    req.on('end', () => resolve(size <= limit ? Buffer.concat(chunks) : undefined))
+    req.on('error', reject)
+  })
+}
+
+function send(url: URL, method: string, headers: OutgoingHttpHeaders, body: Buffer): Promise<IncomingMessage> {
+  return new Promise((resolve, reject) => {
+    const upstreamReq = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, { method, headers }, resolve)
+    upstreamReq.on('error', reject)
+    upstreamReq.end(body)
+  })
+}
+
 export class Relay {
   readonly state: StateSource
+  readonly codex: CodexAuth
   readonly log: Logger
 
-  constructor(state: StateSource, log: Logger) {
+  constructor(state: StateSource, codex: CodexAuth, log: Logger) {
     this.state = state
+    this.codex = codex
     this.log = log
   }
 
@@ -54,17 +88,46 @@ export class Relay {
       req.resume()
       return jsonError(res, 401, 'invalid or missing mu-dsh relay key', 'invalid_request_error')
     }
-    const target = upstreamUrl(relay.upstream, req.url ?? '/')
+    const path = req.url ?? '/'
+    if (path === CODEX_PREFIX || path.startsWith(`${CODEX_PREFIX}/`) || path.startsWith(`${CODEX_PREFIX}?`)) {
+      this.#codex(req, res, user, started).catch((error: unknown) => {
+        this.log.error(`relay: user=${user} ${req.method} ${req.url} -> ${String(error)}`)
+        if (res.headersSent) res.destroy()
+        else jsonError(res, 502, `relay error: ${String(error)}`, 'upstream_error')
+      })
+      return
+    }
+    if (path === '/deepseek' || path.startsWith('/deepseek/') || path.startsWith('/deepseek?')) {
+      const tool = path.split('?')[0]
+      if (!relay.deepseek || !DEEPSEEK_TOOLS.has(tool) || req.method !== 'POST') {
+        req.resume()
+        const message = relay.deepseek
+          ? 'the DeepSeek route serves only POST /deepseek/v1/tools/search and /deepseek/v1/tools/fetch'
+          : 'this mu-dsh has no [deepseek] web search'
+        return jsonError(res, 404, message, 'invalid_request_error')
+      }
+      const target = new URL(`${relay.deepseek.upstream.replace(/\/+$/, '')}/${tool.slice(tool.lastIndexOf('/') + 1)}`)
+      return this.#pass(req, res, user, started, target, relay.deepseek.api_key)
+    }
+    if (relay.upstream === null) {
+      req.resume()
+      return jsonError(res, 404, 'this mu-dsh has no [llm] inference service; use the ChatGPT (Codex) models', 'invalid_request_error')
+    }
+    const target = upstreamUrl(relay.upstream, path)
     if (target === undefined) {
       req.resume()
       return jsonError(res, 404, 'the relay only serves /v1/*', 'invalid_request_error')
     }
+    this.#pass(req, res, user, started, target, relay.api_key)
+  }
 
+  /** Stream the request to `target` with the site's key in place of the caller's, and the answer back. */
+  #pass(req: IncomingMessage, res: ServerResponse, user: string, started: number, target: URL, apiKey: string): void {
     const headers = forwardHeaders(req.headers)
     delete headers.authorization
     delete headers['x-api-key']
     delete headers.host
-    if (relay.api_key) headers.authorization = `Bearer ${relay.api_key}`
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`
 
     const send = target.protocol === 'https:' ? httpsRequest : httpRequest
     const upstreamReq = send(target, { method: req.method, headers }, (upstream) => {
@@ -84,5 +147,76 @@ export class Relay {
       if (!res.writableFinished) upstreamReq.destroy()
     })
     req.pipe(upstreamReq)
+  }
+
+  async #codex(req: IncomingMessage, res: ServerResponse, user: string, started: number): Promise<void> {
+    const codex = this.state.current.relay.codex
+    const path = (req.url ?? '/').split('?')[0]
+    if (!codex || path !== `${CODEX_PREFIX}/v1/responses` || req.method !== 'POST') {
+      req.resume()
+      const message = codex ? 'the Codex route serves only POST /codex/v1/responses' : 'this mu-dsh shares no ChatGPT sign-in'
+      return jsonError(res, 404, message, 'invalid_request_error')
+    }
+    const encoding = req.headers['content-encoding']
+    if (encoding !== undefined && encoding !== 'identity') {
+      req.resume()
+      return jsonError(res, 415, `the Codex route takes uncompressed bodies, not ${encoding}`, 'invalid_request_error')
+    }
+    const raw = await readBody(req, MAX_CODEX_BODY)
+    if (raw === undefined) return jsonError(res, 413, 'request body too large', 'invalid_request_error')
+    let body: Buffer
+    try {
+      const parsed = JSON.parse(raw.toString('utf8')) as unknown
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not a JSON object')
+      adaptRequest(parsed as Record<string, unknown>)
+      body = Buffer.from(JSON.stringify(parsed))
+    } catch (error) {
+      const status = error instanceof CodexError ? error.status : 400
+      return jsonError(res, status, error instanceof CodexError ? error.message : `invalid JSON body: ${String(error)}`, 'invalid_request_error')
+    }
+
+    const target = new URL(`${codex.upstream.replace(/\/+$/, '')}/codex/responses`)
+    const passed = forwardHeaders(req.headers)
+    for (const name of ['authorization', 'x-api-key', 'host', 'content-length', 'content-encoding', 'accept-encoding']) delete passed[name]
+    let upstream: IncomingMessage | undefined
+    let gone = false
+    // A caller gone before the answer must not leave a generation running upstream.
+    res.on('close', () => {
+      if (res.writableFinished) return
+      gone = true
+      upstream?.destroy()
+    })
+    const attempt = async (credential: CodexCredential) => {
+      upstream = await send(target, 'POST', { ...passed, ...codexHeaders(credential, body.length) }, body)
+      if (gone) upstream.destroy()
+      return upstream
+    }
+
+    try {
+      const credential = await this.codex.credential()
+      upstream = await attempt(credential)
+      if (upstream.statusCode === 401) {
+        // Revoked early, or refreshed elsewhere: renew once and try again.
+        upstream.resume()
+        upstream = await attempt(await this.codex.renew(credential))
+      }
+    } catch (error) {
+      if (!(error instanceof CodexError)) throw error
+      this.log.error(`relay: user=${user} codex -> ${error.message}`)
+      return jsonError(res, error.status, error.message, 'upstream_error')
+    }
+
+    if (upstream === undefined || gone) return
+    const status = upstream.statusCode ?? 502
+    const streaming = status < 300 && String(upstream.headers['content-type'] ?? '').startsWith('text/event-stream')
+    const headers = forwardHeaders(upstream.headers)
+    if (streaming) delete headers['content-length']
+    res.writeHead(status, upstream.statusMessage, headers)
+    const out = streaming ? upstream.pipe(new CodexEvents()) : upstream
+    out.pipe(res)
+    upstream.on('error', () => res.destroy())
+    res.on('finish', () => {
+      this.log.info(`relay: user=${user} ${req.method} ${req.url} -> codex ${status} ${Date.now() - started}ms`)
+    })
   }
 }

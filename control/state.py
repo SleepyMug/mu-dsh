@@ -5,18 +5,29 @@ plane and the Node gateway. Format (version 1)::
 
     {
       "version": 1,
+      "node": "/abs/path/to/node",
       "gateway": {"listen_host", "listen_port", "public_url", "session_max_age_days"},
       "session_secret": "...",
       "control_socket": "/run/mu-dsh/control.sock",
-      "relay": {"listen_host", "listen_port", "upstream", "api_key"},
+      "relay": {"listen_host", "listen_port", "upstream" (null without [llm]), "api_key",
+                "codex": {"upstream", "credentials"} or null,
+                "deepseek": {"upstream", "api_key"} or null},
       "users": {
         "<name>": {"port", "llm_key", "enabled", "up", "token", "error", "mode"}
       }
     }
 
-``token`` is the user's current dsh launch token, or null while it is not up.
-``mode`` is "normal" or "recovery". Passwords are checked and workspace actions
-requested over ``control_socket`` (see controlserver.py), never through here.
+``node`` is the configured Node.js, which `mu-dsh gateway` runs the gateway
+with (config.toml itself is root's alone). ``token`` is the user's current dsh
+launch token, or null while it is not up.
+``mode`` is "normal" or "recovery". Passwords are checked and workspace
+actions requested over ``control_socket`` (see controlserver.py), never
+through here.
+
+``relay.codex`` is set when ``[codex]`` is configured: the Codex backend, and
+the gateway's own file holding the shared ChatGPT sign-in, which
+``mu-dsh codex login`` writes as the gateway's user (codexauth.py) and the
+relay refreshes (gateway/src/codex.ts).
 """
 
 from __future__ import annotations
@@ -31,10 +42,18 @@ from control.config import Config
 from control.users import User
 
 
-def render(config: Config, users: dict[str, User], session_secret: str, control_socket: str, status: dict[str, dict]) -> dict:
+def render(
+    config: Config,
+    users: dict[str, User],
+    session_secret: str,
+    control_socket: str,
+    status: dict[str, dict],
+    codex_credentials: str = "",
+) -> dict:
     """Build the gateway.json payload from configuration, users, and process status."""
     return {
         "version": 1,
+        "node": config.runtime.node,
         "gateway": {
             "listen_host": config.gateway.listen.host,
             "listen_port": config.gateway.listen.port,
@@ -46,8 +65,12 @@ def render(config: Config, users: dict[str, User], session_secret: str, control_
         "relay": {
             "listen_host": config.relay.listen.host,
             "listen_port": config.relay.listen.port,
-            "upstream": config.llm.base_url,
-            "api_key": config.llm.api_key,
+            "upstream": config.llm.base_url if config.llm else None,
+            "api_key": config.llm.api_key if config.llm else "",
+            "codex": {"upstream": config.codex.base_url, "credentials": codex_credentials} if config.codex else None,
+            "deepseek": (
+                {"upstream": config.deepseek.base_url, "api_key": config.deepseek.api_key} if config.deepseek else None
+            ),
         },
         "users": {
             name: {

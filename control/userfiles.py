@@ -6,14 +6,13 @@ with root privileges. It imports nothing from the control package; the
 caller sends everything it needs as JSON on stdin:
 
     {"dsh_home": "...", "env_block": "...", "env_begin": "...", "env_end": "...",
-     "home_patch": "...", "patch_marker": "...",
+     "home_patch": "...",
      "bundle": "mu-dsh-defaults", "base_bundle": "@deepseek-ai/dsh-base",
      "reset_profile": "web" | null, "refused_env": {"names": [...], "prefixes": [...]} | null}
 
 It puts the managed block at the top of ~/.dsh/.env, writes the home-level
-patch (keeping one backup of a file the user wrote there), and lists the
-defaults bundle in every profile built on dsh's base bundle, right after
-dsh's own bundles.
+patch, and lists the defaults bundle in every profile built on dsh's base
+bundle, right after dsh's own bundles.
 
 ``reset_profile`` sets that profile's settings file aside (as dsh's own
 recovery does) before the next start. ``refused_env`` (recovery mode) comments
@@ -89,12 +88,7 @@ def write_env(home, req):
 
 def write_home_patch(home, req):
     path = os.path.join(home, "cordis.patch.yml")
-    existing = read(path)
-    if existing is not None and not existing.startswith(req["patch_marker"]):
-        backup = path + ".pre-mu-dsh"
-        if not os.path.lexists(backup):
-            atomic_write(backup, existing, 0o600)
-    if existing != req["home_patch"]:
+    if read(path) != req["home_patch"]:
         atomic_write(path, req["home_patch"], 0o600)
 
 

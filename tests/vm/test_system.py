@@ -38,6 +38,10 @@ public_url = "http://{host}:{port}"
 [relay]
 listen = "127.0.0.1:8401"
 
+[runtime]
+node = "/opt/node/bin/node"
+npm = "/opt/node/bin/npm"
+
 [dsh]
 version = "{dsh_version}"
 port_base = 20000
@@ -62,6 +66,15 @@ max_tokens = 4096
 [[llm.models]]
 id = "other-model"
 context_window = 32768
+
+[codex]
+# The fake upstream stands in for the Codex backend too.
+base_url = "http://127.0.0.1:9000/backend-api"
+
+[deepseek]
+# ... and for DeepSeek's Search and Fetch APIs.
+api_key = "real-deepseek-key"
+base_url = "http://127.0.0.1:9000/ds/v1/tools"
 """
 
 OVERRIDE_DEFAULT_MODEL = """\
@@ -277,7 +290,12 @@ class SystemTest(unittest.TestCase):
     def signed_in(self, user: str) -> Browser:
         b = self.browser()
         self.assertEqual(b.login(user, PASSWORDS[user]).status, 303)
-        chain = b.follow(f"/u/{user}/")
+        # The gateway reads gateway.json on a 500 ms poll, so just after it says "up" the
+        # gateway may still answer with its Starting page (503) for a moment.
+        chain = wait_until(
+            lambda: (c := b.follow(f"/u/{user}/"))[-1].status != 503 and c, timeout=10, interval=0.25,
+            what=f"{user}'s workspace past the Starting page",
+        )
         self.assertEqual(chain[-1].status, 200, [(r.status, r.header("location")) for r in chain])
         return b
 
@@ -286,16 +304,25 @@ class SystemTest(unittest.TestCase):
     def test_01_install(self):
         out = self.sh("cd /root/mu-dsh && ./install.sh", timeout=300)
         self.assertIn("Next steps", out.stdout)
-        for path in ["/opt/mu-dsh/control/cli.py", "/opt/mu-dsh/gateway/src/main.ts", "/usr/local/bin/mu-dsh",
+        for path in ["/opt/mu-dsh/control/cli.py", "/opt/mu-dsh/gateway/src/main.ts", "/opt/mu-dsh/bin/mu-dsh",
                      "/etc/systemd/system/mu-dsh.service", "/etc/systemd/system/mu-dsh-gateway.service"]:
             self.sh(f"test -e {path}")
-        self.assertEqual(self.sh("stat -c %a /etc/mu-dsh/config.toml").stdout.strip(), "600")
-        self.assertNotIn("@NODE@", self.sh("cat /etc/systemd/system/mu-dsh-gateway.service").stdout)
+        self.assertEqual(self.sh("stat -c %a /etc/opt/mu-dsh/config.toml").stdout.strip(), "600")
+        # The tests below run the command by name, through the link install.sh puts on PATH.
+        self.assertEqual(self.sh("command -v mu-dsh").stdout.strip(), "/usr/local/sbin/mu-dsh")
         self.sh("id mu-dsh")
+        modes = self.sh("stat -c '%n %U %a' /var/opt/mu-dsh /var/opt/mu-dsh/state /var/opt/mu-dsh/cache /var/opt/mu-dsh/gateway")
+        self.assertEqual(modes.stdout.splitlines(), [
+            "/var/opt/mu-dsh root 755", "/var/opt/mu-dsh/state root 700", "/var/opt/mu-dsh/cache root 700",
+            "/var/opt/mu-dsh/gateway mu-dsh 700",
+        ])
+        # Nothing but /opt/mu-dsh, /var/opt/mu-dsh and the two units.
+        for path in ["/etc/mu-dsh", "/var/lib/mu-dsh", "/var/cache/mu-dsh", "/usr/local/bin/mu-dsh", "/usr/local/bin/dsh"]:
+            self.sh(f"test ! -e {path}")
 
     def test_02_configure_and_start(self):
         config = CONFIG.format(host=PUBLIC_HOST, port=self.vm.http_port, dsh_version=vmlib.DSH_VERSION, real_key=REAL_KEY)
-        self.sh("cat > /etc/mu-dsh/config.toml", input=config)
+        self.sh("cat > /etc/opt/mu-dsh/config.toml", input=config)
         self.assertIn("OK", self.sh("mu-dsh check-config").stdout)
         self.sh(
             "systemd-run --unit=fake-llm --property=Restart=always "
@@ -304,23 +331,22 @@ class SystemTest(unittest.TestCase):
         self.sh("systemctl enable --now mu-dsh", timeout=900)  # first start installs dsh
         wait_until(lambda: self.sh("systemctl is-active mu-dsh-gateway", check=False).stdout.strip() == "active", what="gateway active")
         self.assertEqual(self.sh("stat -c '%U %G %a' /run/mu-dsh/control.sock").stdout.split(), ["root", "mu-dsh", "660"])
-        self.sh("test -e /etc/pam.d/mu-dsh")
         install_log = self.sh("journalctl --no-pager -u mu-dsh").stdout
         self.assertIn(f"installing @deepseek-ai/dsh@{vmlib.DSH_VERSION}", install_log)
         self.assertNotIn("not yet covered by allowScripts", install_log, "npm skipped install scripts dsh needs")
         self.assertEqual(
-            self.sh("readlink /opt/mu-dsh/dsh/current").stdout.strip(), f"versions/{vmlib.DSH_VERSION}"
+            self.sh("readlink /var/opt/mu-dsh/dsh/current").stdout.strip(), f"versions/{vmlib.DSH_VERSION}"
         )
-        self.assertIn(vmlib.DSH_VERSION, self.sh("dsh --version").stdout)
+        self.assertIn(vmlib.DSH_VERSION, self.sh("/var/opt/mu-dsh/dsh/bin/dsh --version").stdout)
         resp = wait_until(lambda: self.browser().get("/healthz"), what="gateway /healthz")
         self.assertEqual(resp.status, 200)
 
     def test_03_reinstall_is_idempotent(self):
-        before = self.sh("sha256sum /etc/mu-dsh/config.toml").stdout
+        before = self.sh("sha256sum /etc/opt/mu-dsh/config.toml").stdout
         out = self.sh("cd /root/mu-dsh && ./install.sh")
         self.assertNotIn("Next steps", out.stdout)
         self.assertIn("systemctl restart mu-dsh", out.stdout)
-        self.assertEqual(self.sh("sha256sum /etc/mu-dsh/config.toml").stdout, before)
+        self.assertEqual(self.sh("sha256sum /etc/opt/mu-dsh/config.toml").stdout, before)
         # A source tree whose plugin submodule is not checked out is refused before anything changes.
         installed = self.sh("sha256sum /opt/mu-dsh/plugins/mu-dsh-files/lib/client.js").stdout
         self.sh("rm -rf /root/unchecked && cp -R /root/mu-dsh /root/unchecked && rm -rf /root/unchecked/plugins/mu-dsh-files/*")
@@ -333,24 +359,28 @@ class SystemTest(unittest.TestCase):
     def test_04_user_add(self):
         for user, password in PASSWORDS.items():
             self.sh(f"test ! -e /home/{user}")
-            out = self.sh(f"mu-dsh user add {user} --password-stdin", input=password + "\n")
+            out = self.sh(f"mu-dsh user create {user} --password-stdin", input=password + "\n")
             self.assertIn("reloaded", out.stdout)
-            self.assertIn("created Unix account", out.stdout)
+            self.assertIn(f"created {user}", out.stdout)
             entry = self.sh(f"getent passwd {user}").stdout.strip().split(":")
             self.assertEqual((entry[5], entry[6]), (f"/home/{user}", "/bin/bash"))
             self.assertEqual(self.sh(f"stat -c %U /home/{user}").stdout.strip(), user)
-            self.assertTrue(self.sh(f"getent shadow {user}").stdout.split(":")[1].startswith("$"), "password not set")
+            # The Unix account has no password; the web password is a hash in root-only users.json.
+            self.assertTrue(self.sh(f"getent shadow {user}").stdout.split(":")[1].startswith("!"), "Unix password set")
+        users = json.loads(self.sh("cat /var/opt/mu-dsh/state/users.json").stdout)["users"]
+        self.assertTrue(all(u["password_hash"].startswith("scrypt$") for u in users.values()), users)
+        self.assertNotIn("password_hash", self.sh("cat /run/mu-dsh/gateway.json").stdout)
         for name, why in (("carol", "already exists"), ("root", "already exists"), ("Bad.Name", "invalid user name")):
-            out = self.sh(f"mu-dsh user add {name} --password-stdin", input="x\n", check=False)
+            out = self.sh(f"mu-dsh user create {name} --password-stdin", input="x\n", check=False)
             self.assertNotEqual(out.returncode, 0)
             self.assertIn(why, out.stderr)
-        dup = self.sh("mu-dsh user add alice --password-stdin", input="x\n", check=False)
+        dup = self.sh("mu-dsh user create alice --password-stdin", input="x\n", check=False)
         self.assertIn("already managed", dup.stderr)
         state = self.wait_up("alice", "bob")
         self.assertEqual(state["users"]["alice"]["port"], 20000)
         self.assertEqual(state["users"]["bob"]["port"], 20001)
         listing = self.sh("mu-dsh user list").stdout
-        self.assertRegex(listing, r"alice\s+20000\s+yes\s+up")
+        self.assertRegex(listing, r"alice\s+created\s+20000\s+yes\s+up")
 
     def test_05_provisioned_files(self):
         self.assertEqual(self.sh("stat -c '%U %a' /home/alice/.dsh").stdout.split(), ["alice", "700"])
@@ -368,13 +398,13 @@ class SystemTest(unittest.TestCase):
         home_patch = self.sh("cat /home/alice/.dsh/cordis.patch.yml").stdout
         self.assertTrue(home_patch.startswith("# Managed by mu-dsh"))
         self.assertNotIn("llm-pi-ai", home_patch)
-        bundle = "/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults"
+        bundle = "/var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults"
         self.assertEqual(self.sh(f"stat -c '%U %a' {bundle}/cordis.patch.yml").stdout.split(), ["root", "644"])
         for profile in ("web", "headless"):
             manifest = json.loads(self.sh(f"cat /home/alice/.dsh/profiles/{profile}/package.json").stdout)
             self.assertEqual(manifest["dsh"]["profile"]["bundles"][-1], "mu-dsh-defaults")
         self.sh("test ! -e /home/carol/.dsh")
-        dump = self.sh("runuser -l alice -c 'dsh --profile web --dump-config'")
+        dump = self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh --profile web --dump-config'")
         self.assertNotIn("mu-dsh-defaults", dump.stderr, "dsh skipped the defaults bundle")
         config = dump.stdout
         self.assertIn("mode: DISABLED", config)
@@ -449,12 +479,34 @@ class SystemTest(unittest.TestCase):
         self.assertEqual(self.fake_llm_requests()[-1]["authorization"], f"Bearer {REAL_KEY}")
         self.assertEqual(self.relay_status("mudsh-not-a-key"), "401")
         self.assertEqual(self.relay_status(""), "401")
+        # DeepSeek web search: the site key replaces alice's, and only Search and Fetch pass.
+        key = users["alice"]["llm_key"]
+        self.sh("curl -sf -X DELETE http://127.0.0.1:9000/requests")
+        search = self.sh(
+            f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {key}' -H 'content-type: application/json' "
+            "-d '{\"query\": \"q\"}' http://127.0.0.1:8401/deepseek/v1/tools/search"
+        ).stdout
+        self.assertEqual(search, "200")
+        self.assertEqual([(r["path"], r["authorization"], r["query"]) for r in self.fake_llm_requests()],
+                         [("/ds/v1/tools/search", "Bearer real-deepseek-key", "q")])
+        other = self.sh(f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {key}' -d '{{}}' "
+                        "http://127.0.0.1:8401/deepseek/v1/chat/completions").stdout
+        self.assertEqual(other, "404")
+        # Users' dsh searches through it; DeepSeek's whole-model-turn search stays off.
+        bundle = self.sh("cat /var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/cordis.patch.yml").stdout
+        self.assertIn('baseURL: "http://127.0.0.1:8401/deepseek/v1/tools"', bundle)
+        self.assertIn('searchProvider: "deepseek-search-api"', bundle)
+        policy = self.sh("cat /home/alice/.dsh/cordis.patch.yml").stdout
+        self.assertIn('- id: "web-search-deepseek"\n  disabled: true', policy)
+        self.assertNotIn("web-deepseek-api", policy)
+        config = self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh --profile web --dump-config'").stdout
+        self.assertRegex(config, r"- id: web-deepseek-api\n(?:.*\n)*?\s+baseURL: http://127.0.0.1:8401/deepseek/v1/tools")
         # The relay is loopback-only.
         self.assertIn("127.0.0.1:8401", self.sh("ss -ltnH 'sport = :8401'").stdout)
 
     def test_11_model_call_through_dsh(self):
         self.sh("curl -sf -X DELETE http://127.0.0.1:9000/requests")
-        out = self.sh("runuser -l alice -c 'dsh headless \"Say hi\"'", timeout=180)
+        out = self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh headless \"Say hi\"'", timeout=180)
         self.assertIn(FAKE_REPLY, out.stdout)
         requests = self.fake_llm_requests()
         self.assertTrue(requests, "the fake LLM saw no request")
@@ -467,11 +519,11 @@ class SystemTest(unittest.TestCase):
         # Copied from the plugins/ submodule, then installed next to dsh as a dependency of the
         # defaults bundle, which mounts it.
         self.assertEqual(self.sh("ls /opt/mu-dsh/plugins/mu-dsh-files").stdout.split(), ["lib", "package.json"])
-        plugin = "/opt/mu-dsh/dsh/node_modules/mu-dsh-files"
+        plugin = "/var/opt/mu-dsh/dsh/node_modules/mu-dsh-files"
         self.assertEqual(self.sh(f"stat -c '%U %a' {plugin}/lib/client.js").stdout.split(), ["root", "644"])
-        bundle = json.loads(self.sh("cat /opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/package.json").stdout)
+        bundle = json.loads(self.sh("cat /var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/package.json").stdout)
         self.assertEqual(bundle["dependencies"], {"mu-dsh-files": json.loads(self.sh(f"cat {plugin}/package.json").stdout)["version"]})
-        self.assertRegex(self.sh("runuser -l alice -c 'dsh --profile web --dump-config'").stdout, r"- id: mu-dsh-files\n\s+name: mu-dsh-files")
+        self.assertRegex(self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh --profile web --dump-config'").stdout, r"- id: mu-dsh-files\n\s+name: mu-dsh-files")
 
         b = self.signed_in("alice")
         # The web client loads the browser half.
@@ -538,6 +590,96 @@ class SystemTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def codex_call_status(self) -> str:
+        return self.sh(
+            "curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer "
+            + self.gateway_state()["users"]["alice"]["llm_key"]
+            + "' -H 'content-type: application/json' -d '{\"model\":\"x\",\"stream\":true,\"input\":[]}' "
+            "http://127.0.0.1:8401/codex/v1/responses",
+            check=False,
+        ).stdout
+
+    def test_11b_codex(self):
+        # Not signed in yet: users' dsh lists the Codex models, but calls fail with a pointer to the admin.
+        self.assertEqual(self.sh("mu-dsh codex status", check=False).returncode, 1)
+        self.assertEqual(self.codex_call_status(), "503")
+        self.assertIn("not signed in to ChatGPT", self.sh("mu-dsh check-config").stdout)
+
+        # What `mu-dsh codex login` saves after the device sign-in (which needs OpenAI itself).
+        claims = {"https://api.openai.com/auth": {"chatgpt_account_id": "acct-vm", "chatgpt_plan_type": "pro"},
+                  "https://api.openai.com/profile": {"email": "team@example.test"}}
+        access = "e30." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".sig"
+        credential = {"type": "oauth", "access": access, "refresh": "rt-vm", "expires": int(time.time() * 1000) + 864_000_000,
+                      "accountId": "acct-vm"}
+        signin = "/var/opt/mu-dsh/gateway/codex.json"
+        # `mu-dsh codex` runs the gateway's tool as the gateway's user, never as root: a file
+        # only root may read stays unreadable to it.
+        self.sh(f"umask 077 && cat > {signin}", input=json.dumps(credential))
+        refused = self.sh("mu-dsh codex status", check=False)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("EACCES", refused.stderr)
+        self.sh(f"rm {signin} && runuser -u mu-dsh -- sh -c 'umask 077 && cat > {signin}'", input=json.dumps(credential))
+        self.assertIn("team@example.test (pro), id acct-vm", self.sh("mu-dsh codex status").stdout)
+
+        # The bundle lists the npm-installed dsh's Codex catalog, each model with its thinking levels.
+        package = f"/var/opt/mu-dsh/dsh/versions/{vmlib.DSH_VERSION}/lib/node_modules/@deepseek-ai/dsh"
+        models = json.loads(self.sh(
+            "python3 -I -c 'import json, sys; sys.path.insert(0, \"/opt/mu-dsh\"); from pathlib import Path; "
+            "from control.codexcatalog import CodexCatalog; from control.config import CodexConfig; "
+            f"print(json.dumps(CodexCatalog().models(CodexConfig(\"\", \"\", \"\", \"\"), Path(\"{package}\"), \"/opt/node/bin/node\")))'"
+        ).stdout)
+        model = next(m for m in models if "xhigh" in (m["reasoningEfforts"] or {}))
+        bundle = self.sh("cat /var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/cordis.patch.yml").stdout
+        self.assertIn('mu-dsh-codex:\n        displayName: "ChatGPT (Codex)"\n        api: "openai-responses"', bundle)
+        self.assertIn(f'- id: "{model["id"]}"', bundle)
+
+        # alice picks it at xhigh; her dsh's request reaches "Codex" as the shared account, effort intact.
+        patch = "/home/alice/.dsh/profiles/headless/cordis.patch.yml"
+        self.sh(f"runuser -u alice -- tee {patch} >/dev/null", input=(
+            "- id: agent-default-model\n  config:\n    provider: mu-dsh-codex\n"
+            f"    model: {model['id']}\n    reasoningEffort: xhigh\n"
+        ))
+        try:
+            self.sh("curl -sf -X DELETE http://127.0.0.1:9000/requests")
+            self.assertIn(FAKE_REPLY, self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh headless \"Say hi\"'", timeout=180).stdout)
+        finally:
+            self.sh(f"runuser -u alice -- tee {patch} >/dev/null", input="[]\n")
+        # The turn itself, and dsh's session title (at the model's least effort), in either order.
+        requests = self.fake_llm_requests()
+        for r in requests:
+            self.assertEqual(r["path"], "/backend-api/codex/responses")
+            self.assertEqual((r["authorization"], r["account"], r["beta"]), (f"Bearer {access}", "acct-vm", "responses=experimental"))
+            self.assertEqual((r["model"], r["store"], r["include"]), (model["id"], False, ["reasoning.encrypted_content"]))
+            self.assertIn(r["reasoning"]["effort"], model["reasoningEfforts"].values())
+        self.assertIn(model["reasoningEfforts"]["xhigh"], [r["reasoning"]["effort"] for r in requests])
+        log = self.sh("journalctl --no-pager -u mu-dsh-gateway | grep 'relay: user=alice POST /codex/v1/responses -> codex 200'", check=False)
+        self.assertTrue(log.stdout, "relay did not log alice's Codex request")
+
+        # Codex alone: without [llm], the Codex model is everyone's default and /v1 is refused.
+        config = self.sh("cat /etc/opt/mu-dsh/config.toml").stdout
+        codex_only = config[: config.index("[llm]")] + config[config.index("[codex]"):].replace(
+            "[codex]\n", f'[codex]\ndefault_model = "{model["id"]}"\n', 1
+        )
+        self.sh("cat > /etc/opt/mu-dsh/config.toml", input=codex_only)
+        self.assertIn(f"default model: mu-dsh-codex / {model['id']}", self.sh("mu-dsh check-config").stdout)
+        self.sh("systemctl reload mu-dsh")
+        bundle_file = "/var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/cordis.patch.yml"
+        wait_until(lambda: '      mu-dsh:\n' not in self.sh(f"cat {bundle_file}").stdout, timeout=60, what="bundle without [llm]")
+        self.wait_up("alice")
+        try:
+            self.sh("curl -sf -X DELETE http://127.0.0.1:9000/requests")
+            self.assertIn(FAKE_REPLY, self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh headless \"Say hi\"'", timeout=180).stdout)
+            self.assertEqual({r["model"] for r in self.fake_llm_requests()}, {model["id"]})
+            self.assertEqual(self.relay_status(self.gateway_state()["users"]["alice"]["llm_key"]), "404")
+        finally:
+            self.sh("cat > /etc/opt/mu-dsh/config.toml", input=config)
+            self.sh("systemctl reload mu-dsh")
+        wait_until(lambda: '      mu-dsh:\n' in self.sh(f"cat {bundle_file}").stdout, timeout=60, what="bundle with [llm] again")
+        self.wait_up("alice")
+
+        self.assertIn("removed the ChatGPT sign-in", self.sh("mu-dsh codex logout").stdout)
+        self.assertEqual(self.codex_call_status(), "503")
+
     def test_12_crash_recovery(self):
         b = self.signed_in("alice")
         old_token = self.gateway_state()["users"]["alice"]["token"]
@@ -563,11 +705,11 @@ class SystemTest(unittest.TestCase):
         self.wait_up("alice", "bob")
         for path in patches:
             self.assertEqual(self.sh(f"cat {path}").stdout, OVERRIDE_DEFAULT_MODEL, "mu-dsh touched the user's patch")
-        config = self.sh("runuser -l alice -c 'dsh --profile web --dump-config'").stdout
+        config = self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh --profile web --dump-config'").stdout
         self.assertRegex(config, r"- id: agent-default-model\n(?:.*\n)*?\s+model: other-model")
         self.assertIn("mode: DISABLED", config)
         self.sh("curl -sf -X DELETE http://127.0.0.1:9000/requests")
-        self.assertIn(FAKE_REPLY, self.sh("runuser -l alice -c 'dsh headless \"Say hi\"'", timeout=180).stdout)
+        self.assertIn(FAKE_REPLY, self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh headless \"Say hi\"'", timeout=180).stdout)
         self.assertEqual(self.fake_llm_requests()[0]["model"], "other-model")
         for path in patches:
             self.sh(f"runuser -u alice -- tee {path} >/dev/null", input="[]\n")
@@ -636,7 +778,7 @@ class SystemTest(unittest.TestCase):
         out = self.sh("mu-dsh user restart alice --recovery").stdout
         self.assertIn("recovery mode", out)
         self.alice_in("recovery", "alice in recovery via the CLI")
-        self.assertRegex(self.sh("mu-dsh user list").stdout, r"alice\s+20000\s+yes\s+up \(recovery mode\)")
+        self.assertRegex(self.sh("mu-dsh user list").stdout, r"alice\s+created\s+20000\s+yes\s+up \(recovery mode\)")
         # Recovery mode does not outlive the service.
         self.sh("systemctl restart mu-dsh", timeout=180)
         self.wait_up("alice", "bob")
@@ -652,31 +794,68 @@ class SystemTest(unittest.TestCase):
         self.assertIn("not an enabled mu-dsh user", refused.stderr)
 
     def test_13_password_change(self):
+        shadow = self.sh("getent shadow alice").stdout
         b = self.browser()
-        self.sh("mu-dsh user passwd alice --password-stdin", input="alice-pass-2\n")
+        self.assertIn("web sign-in password changed", self.sh("mu-dsh user passwd alice --password-stdin", input="alice-pass-2\n").stdout)
         self.assertEqual(b.login("alice", "alice-pass-1").status, 401)
         self.assertEqual(b.login("alice", "alice-pass-2").status, 303)
-        # A change made the Unix way (what `passwd` does) applies to the web at once.
-        self.sh("chpasswd", input="alice:alice-pass-3\n")
-        self.assertEqual(b.login("alice", "alice-pass-2").status, 401)
-        self.assertEqual(b.login("alice", "alice-pass-3").status, 303)
-        # And the user can change it from the web; the Unix password follows.
-        shadow_before = self.sh("getent shadow alice").stdout
+        # The user changes it from the web, under mu-dsh's rules.
         form = {"Content-Type": "application/x-www-form-urlencoded"}
+        weak = b.request("POST", "/account/password", b"current=alice-pass-2&new=short&repeat=short", form)
+        self.assertEqual(weak.status, 400)
+        self.assertIn(b"at least 8 characters", weak.body)
         strong = "Tq8#vLz2-mWp"
-        change = f"current=alice-pass-3&new={strong}&repeat={strong}".encode().replace(b"#", b"%23")
+        change = f"current=alice-pass-2&new={strong}&repeat={strong}".encode().replace(b"#", b"%23")
         done = b.request("POST", "/account/password", change, form)
         self.assertEqual((done.status, done.header("location")), (303, "/?changed=password"), done.body[-300:])
         PASSWORDS["alice"] = strong
-        self.assertNotEqual(self.sh("getent shadow alice").stdout, shadow_before)
-        self.assertEqual(self.browser().login("alice", "alice-pass-3").status, 401)
+        self.assertEqual(self.browser().login("alice", "alice-pass-2").status, 401)
+        self.assertEqual(self.browser().login("alice", strong).status, 303)
+        # Neither change touched the Unix account, and a Unix password does not sign in to the web.
+        self.assertEqual(self.sh("getent shadow alice").stdout, shadow)
+        self.sh("chpasswd", input="alice:unix-only-pass\n")
+        self.assertEqual(self.browser().login("alice", "unix-only-pass").status, 401)
+        self.assertEqual(self.browser().login("alice", strong).status, 303)
+        self.sh("usermod --lock alice")  # nor does locking it stop the web sign-in; `user disable` does
         self.assertEqual(self.browser().login("alice", strong).status, 303)
 
-    def test_14_locked_account(self):
-        self.sh("usermod --lock bob")
-        self.assertEqual(self.browser().login("bob", PASSWORDS["bob"]).status, 401)
-        self.sh("usermod --unlock bob")
-        self.assertEqual(self.browser().login("bob", PASSWORDS["bob"]).status, 303)
+    def test_14_add_existing_account(self):
+        # carol's account predates mu-dsh: `user create` refuses it (test_04), `user add` serves it,
+        # but not while it has a ~/.dsh of its own or is in a root-equivalent group.
+        add = "mu-dsh user add carol --password-stdin"
+        PASSWORDS["carol"] = "carol-web-1"
+        self.sh("runuser -u carol -- mkdir /home/carol/.dsh")
+        refused = self.sh(add, input="carol-web-1\n", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("already has /home/carol/.dsh", refused.stderr)
+        self.sh("rm -r /home/carol/.dsh && groupadd -f docker && usermod -aG docker carol")
+        refused = self.sh(add, input="carol-web-1\n", check=False)
+        self.assertIn("carol is in docker", refused.stderr)
+        self.assertIn("--allow-privileged", refused.stderr)
+        self.sh("gpasswd -d carol docker")
+        shadow = self.sh("getent shadow carol").stdout
+        self.assertIn("added carol's existing Unix account", self.sh(add, input="carol-web-1\n").stdout)
+        self.wait_up("carol")
+        self.assertEqual(self.sh("stat -c '%U %a' /home/carol/.dsh").stdout.split(), ["carol", "700"])
+        self.assertRegex(self.sh("mu-dsh user list").stdout, r"carol\s+added\s+20002\s+yes\s+up")
+        self.signed_in("carol")
+        self.assertEqual(self.sh("getent shadow carol").stdout, shadow, "the account itself is untouched")
+        # Each kind leaves the way it came.
+        self.assertIn("use `user remove`", self.sh("mu-dsh user delete carol", check=False).stderr)
+        self.assertIn("use `user delete`", self.sh("mu-dsh user remove alice", check=False).stderr)
+        # Removing carol deletes her ~/.dsh and nothing else of hers.
+        self.sh("runuser -u carol -- touch /home/carol/keep.txt")
+        self.sh("runuser -u carol -- nohup sleep 700 </dev/null >/dev/null 2>&1 &")
+        self.assertIn("removed carol", self.sh("mu-dsh user remove carol").stdout)
+        self.assertIsNone(self.dsh_pid(20002))
+        self.sh("test ! -e /home/carol/.dsh && test -e /home/carol/keep.txt && id carol")
+        self.assertEqual(self.sh("pgrep -f 'sleep 700'", check=False).returncode, 0, "carol's own process was killed")
+        self.assertEqual(self.browser().login("carol", PASSWORDS["carol"]).status, 401)
+        self.assertNotIn("carol", self.gateway_state()["users"])
+        self.sh("pkill -f 'sleep 700'")
+        # Added again with a fresh ~/.dsh, and kept: --purge must only remove her (test_21).
+        self.sh(add, input="carol-web-1\n")
+        self.wait_up("carol")
 
     def test_15_disable_and_enable(self):
         b = self.signed_in("bob")
@@ -684,7 +863,7 @@ class SystemTest(unittest.TestCase):
         wait_until(lambda: self.dsh_pid(20001) is None, timeout=60, what="bob's dsh stopped")
         wait_until(lambda: b.get("/u/bob/").status == 303, timeout=30, what="bob's session rejected")
         self.assertEqual(self.browser().login("bob", PASSWORDS["bob"]).status, 401)
-        self.assertRegex(self.sh("mu-dsh user list").stdout, r"bob\s+20001\s+no\s+disabled")
+        self.assertRegex(self.sh("mu-dsh user list").stdout, r"bob\s+created\s+20001\s+no\s+disabled")
         self.sh("mu-dsh user enable bob")
         self.wait_up("bob")
         self.signed_in("bob")
@@ -705,10 +884,10 @@ class SystemTest(unittest.TestCase):
 
     def test_17_without_public_url(self):
         """IP-only deployments: with no public_url, the host's own addresses and names work."""
-        config = self.sh("cat /etc/mu-dsh/config.toml").stdout
+        config = self.sh("cat /etc/opt/mu-dsh/config.toml").stdout
         self.assertIn("public_url", config)
         old_pid = self.dsh_pid(20000)
-        self.sh("sed -i '/^public_url/d' /etc/mu-dsh/config.toml && systemctl reload mu-dsh")
+        self.sh("sed -i '/^public_url/d' /etc/opt/mu-dsh/config.toml && systemctl reload mu-dsh")
         wait_until(lambda: (pid := self.dsh_pid(20000)) is not None and pid != old_pid, what="alice's dsh restarted")
         self.wait_up("alice", "bob")
         ip = self.sh("ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1").stdout.strip()
@@ -720,7 +899,7 @@ class SystemTest(unittest.TestCase):
             self.assertEqual(chain[-1].status, 200, (host, [(r.status, r.header("location")) for r in chain]))
             self.assertIn(" 101 ", b.websocket_status("/u/alice/api/remote.mux") + " ")
         # Restore the configured public URL for the remaining tests.
-        self.sh("cat > /etc/mu-dsh/config.toml", input=config)
+        self.sh("cat > /etc/opt/mu-dsh/config.toml", input=config)
         self.sh("systemctl reload mu-dsh")
         wait_until(lambda: self.dsh_pid(20000) not in (None, old_pid) and self.gateway_state()["users"]["alice"]["up"]
                    and self.signed_in("alice") is not None, what="gw.test trusted again")
@@ -739,11 +918,11 @@ class SystemTest(unittest.TestCase):
         self.wait_up("alice", "bob", timeout=300)
         self.signed_in("alice")
 
-    def test_20_user_del(self):
+    def test_20_user_delete(self):
         self.sh("runuser -u alice -- nohup sleep 600 </dev/null >/dev/null 2>&1 &")  # a stray process of alice's
         self.assertEqual(self.sh("pgrep -x sleep", check=False).returncode, 0)
-        out = self.sh("mu-dsh user del alice")
-        self.assertIn("deleted the Unix account", out.stdout)
+        out = self.sh("mu-dsh user delete alice")
+        self.assertIn("deleted alice", out.stdout)
         self.assertIsNone(self.dsh_pid(20000))
         self.assertNotEqual(self.sh("id alice", check=False).returncode, 0)
         self.sh("test ! -e /home/alice")
@@ -754,16 +933,16 @@ class SystemTest(unittest.TestCase):
 
     def test_21_uninstall(self):
         self.sh("cd /root/mu-dsh && ./install.sh --uninstall --purge", timeout=120)
-        for path in ["/opt/mu-dsh", "/etc/mu-dsh", "/var/lib/mu-dsh", "/usr/local/bin/mu-dsh", "/usr/local/bin/dsh",
-                     "/etc/systemd/system/mu-dsh.service"]:
+        for path in ["/opt/mu-dsh", "/etc/opt/mu-dsh", "/var/opt/mu-dsh", "/etc/systemd/system/mu-dsh.service",
+                     "/etc/systemd/system/mu-dsh-gateway.service"]:
             self.sh(f"test ! -e {path}")
-        self.sh("test ! -e /etc/pam.d/mu-dsh")
+        self.sh("test ! -L /usr/local/sbin/mu-dsh")
         self.assertNotEqual(self.sh("id mu-dsh", check=False).returncode, 0)
         self.assertIsNone(self.dsh_pid(20001))
-        # --purge deletes the accounts mu-dsh created, and only those.
+        # --purge deletes the accounts mu-dsh created; an added one loses only its ~/.dsh.
         self.assertNotEqual(self.sh("id bob", check=False).returncode, 0)
         self.sh("test ! -e /home/bob")
-        self.sh("id carol && test -d /home/carol")
+        self.sh("id carol && test -e /home/carol/keep.txt && test ! -e /home/carol/.dsh")
 
 
 if __name__ == "__main__":

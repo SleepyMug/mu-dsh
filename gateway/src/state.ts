@@ -17,6 +17,8 @@ export interface UserState {
 
 export interface GatewayState {
   version: 1
+  /** The configured Node.js; a change restarts the gateway on it. */
+  node: string
   gateway: {
     listen_host: string
     listen_port: number
@@ -29,8 +31,13 @@ export interface GatewayState {
   relay: {
     listen_host: string
     listen_port: number
-    upstream: string
+    /** The [llm] service; null when only [codex] is configured. */
+    upstream: string | null
     api_key: string
+    /** DeepSeek's Search and Fetch APIs and the site's key, when [deepseek] is configured. */
+    deepseek?: { upstream: string; api_key: string } | null
+    /** The shared ChatGPT sign-in, when configured (see codex.ts). */
+    codex?: { upstream: string; credentials: string } | null
   }
   users: Record<string, UserState>
 }

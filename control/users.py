@@ -1,13 +1,13 @@
-"""The managed-user registry (/var/lib/mu-dsh/users.json).
+"""The managed-user registry (/var/opt/mu-dsh/state/users.json, root-only).
 
-Passwords are not stored here: each managed user is a Unix account, and the
-gateway checks sign-ins against it through PAM (see controlserver.py).
+Each user's web sign-in password is kept here as a scrypt hash (passwords.py).
+``owned`` says whether mu-dsh created the user's Unix account (`user create`,
+deleted with them) or serves one that existed (`user add`, which it keeps).
 """
 
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import fcntl
 import json
 import os
@@ -30,10 +30,9 @@ class User:
     name: str
     port: int
     llm_key: str
+    password_hash: str
+    owned: bool
     enabled: bool = True
-
-
-_USER_FIELDS = {f.name for f in dataclasses.fields(User)} - {"name"}
 
 
 class UserStore:
@@ -48,16 +47,13 @@ class UserStore:
             raw = json.loads(self.users_file.read_text())
         except FileNotFoundError:
             return {}
-        return {
-            name: User(name=name, **{k: v for k, v in fields.items() if k in _USER_FIELDS})
-            for name, fields in raw.get("users", {}).items()
-        }
+        return {name: User(name=name, **fields) for name, fields in raw.get("users", {}).items()}
 
-    def add(self, name: str, port_base: int) -> User:
+    def add(self, name: str, port_base: int, password_hash: str, owned: bool) -> User:
         with self._edit() as users:
             if name in users:
                 raise UserError(f"{name} is already managed")
-            user = User(name=name, port=allocate_port(users, port_base), llm_key=new_llm_key())
+            user = User(name, allocate_port(users, port_base), new_llm_key(), password_hash, owned)
             users[name] = user
             return user
 
@@ -68,6 +64,10 @@ class UserStore:
     def set_enabled(self, name: str, enabled: bool) -> None:
         with self._edit() as users:
             self._require(users, name).enabled = enabled
+
+    def set_password_hash(self, name: str, password_hash: str) -> None:
+        with self._edit() as users:
+            self._require(users, name).password_hash = password_hash
 
     def rotate_llm_key(self, name: str) -> None:
         with self._edit() as users:

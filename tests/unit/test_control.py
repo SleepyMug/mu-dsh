@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import pwd
@@ -17,9 +18,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from control import codexauth, codexcatalog  # noqa: E402
 from control import config as config_mod  # noqa: E402
-from control import dshenv, managed, state, supervisor  # noqa: E402
+from control import dshenv, managed, passwords, state, supervisor  # noqa: E402
+from control import accounts as accounts_mod  # noqa: E402
 from control.accounts import Account, AccountError, Accounts  # noqa: E402
+from control import dshinstall  # noqa: E402
+from control.dshinstall import DshInstaller, InstallError  # noqa: E402
 from control.admin import UserAdmin  # noqa: E402
 from control.controlserver import ControlServer  # noqa: E402
 from control.changes import Changes  # noqa: E402
@@ -37,6 +42,10 @@ CONFIG = textwrap.dedent(
 
     [relay]
     listen = "127.0.0.1:8401"
+
+    [runtime]
+    node = "/opt/node/bin/node"
+    npm = "/opt/node/bin/npm"
 
     [dsh]
     version = "0.2.1-rc.5"
@@ -96,6 +105,16 @@ class ConfigTest(unittest.TestCase):
             with self.subTest(new=new), self.assertRaises(config_mod.ConfigError):
                 parse(CONFIG.replace(old, new))
 
+    def test_runtime_paths_are_required_and_absolute(self):
+        self.assertEqual(parse().runtime, config_mod.RuntimeConfig("/opt/node/bin/node", "/opt/node/bin/npm"))
+        for old, new, message in [
+            ('npm = "/opt/node/bin/npm"\n', "", "runtime.npm is required"),
+            ('node = "/opt/node/bin/node"', 'node = "node"', "runtime.node must be an absolute path"),
+            ('npm = "/opt/node/bin/npm"', 'npm = "bin/npm"', "runtime.npm must be an absolute path"),
+        ]:
+            with self.subTest(new=new), self.assertRaisesRegex(config_mod.ConfigError, message):
+                parse(CONFIG.replace(old, new))
+
     def test_public_url_is_optional(self):
         cfg = parse(CONFIG.replace('public_url = "http://gw.example:8080/"', ""))
         self.assertEqual((cfg.gateway.public_url, cfg.public_host), ("", ""))
@@ -134,6 +153,161 @@ class ConfigTest(unittest.TestCase):
     def test_listen_ipv6(self):
         self.assertEqual(config_mod.Listen.parse("[::1]:80", "x"), config_mod.Listen("::1", 80))
 
+    def test_deepseek_web_search(self):
+        self.assertIsNone(parse().deepseek)
+        cfg = parse(CONFIG + '\n[deepseek]\napi_key = "sk-ds"\n')
+        self.assertEqual(cfg.deepseek, config_mod.DeepseekConfig("sk-ds", "https://api.deepseek.com/v1/tools", False))
+        for extra, message in [
+            ('api_key = ""', "must not be empty"),
+            ('api_key = "k"\nsend_original_question = "yes"', "true or false"),
+            ('api_key = "k"\nbase_url = "api.deepseek.com"', "must be an http"),
+            ("", "deepseek.api_key is required"),
+        ]:
+            with self.subTest(extra=extra), self.assertRaisesRegex(config_mod.ConfigError, message):
+                parse(CONFIG + "\n[deepseek]\n" + extra + "\n")
+        entries = parse_yaml(managed.defaults_text(cfg))
+        self.assertIn({"id": "web", "config": {"searchProvider": "deepseek-search-api", "fetchProvider": "http"}}, entries)
+        self.assertIn({"id": "web-deepseek-api", "config": {
+            "baseURL": "http://127.0.0.1:8401/deepseek/v1/tools", "apiKeyEnv": "MUDSH_LLM_KEY", "sendOriginalQuestion": False,
+        }}, entries)
+        self.assertNotIn("web-deepseek-api", managed.defaults_text(parse()))
+        # The Messages search stays off either way; the Search API is off only without [deepseek].
+        off = lambda c: [e["id"] for e in managed.policy_entries(c) if e.get("disabled")]  # noqa: E731
+        self.assertEqual(off(parse()), ["web-search-deepseek", "web-deepseek-api"])
+        self.assertEqual(off(cfg), ["web-search-deepseek"])
+        relay = state.render(cfg, {}, "s", "/s", {})["relay"]
+        self.assertEqual(relay["deepseek"], {"upstream": "https://api.deepseek.com/v1/tools", "api_key": "sk-ds"})
+        self.assertIsNone(state.render(parse(), {}, "s", "/s", {})["relay"]["deepseek"])
+
+    def test_codex_alone(self):
+        without_llm = CONFIG[: CONFIG.index("[llm]")]
+        cfg = parse(without_llm + '[codex]\ndefault_model = "gpt-6.2-sol"\n')
+        self.assertIsNone(cfg.llm)
+        self.assertEqual(cfg.default_provider, ("mu-dsh-codex", "gpt-6.2-sol"))
+        with self.assertRaisesRegex(config_mod.ConfigError, "codex.default_model is required without"):
+            parse(without_llm + "[codex]\n")
+        with self.assertRaisesRegex(config_mod.ConfigError, r"\[llm\], \[codex\], or both"):
+            parse(without_llm)
+        models = codexcatalog.resolve(CodexCatalogTest().codex(), CODEX_CATALOG)
+        entries = managed.defaults_entries(cfg, [], models)
+        self.assertEqual(list(entries[0]["config"]["providers"]), ["mu-dsh-codex"])
+        self.assertEqual(entries[1]["config"], {"provider": "mu-dsh-codex", "model": "gpt-6.2-sol"})
+        payload = state.render(cfg, {}, "sec", "/s", {}, "/c.json")
+        self.assertEqual((payload["relay"]["upstream"], payload["relay"]["api_key"]), (None, ""))
+
+    def test_codex(self):
+        self.assertIsNone(parse().codex)
+        cfg = parse(CONFIG + "\n[codex]\n")
+        self.assertEqual(cfg.codex, config_mod.CodexConfig("https://chatgpt.com/backend-api", "mu-dsh-codex", "ChatGPT (Codex)", ""))
+        self.assertEqual(cfg.relay.codex_base_url, "http://127.0.0.1:8401/codex/v1")
+        listed = parse(CONFIG.replace('default_model = "big"', "") + '\n[codex]\ndefault_model = "b"\n[[codex.models]]\nid = "a"\n[[codex.models]]\nid = "b"\ncontext_window = 9\n')
+        self.assertEqual(listed.codex.models, ({"id": "a"}, {"id": "b", "contextWindow": 9}))
+        self.assertEqual(listed.codex.default_model, "b")
+        for extra, message in [
+            ('[codex]\ndefault_model = "x"', "in \\[llm\\] or in \\[codex\\], not both"),
+            ('[codex]\nprovider_id = "mu-dsh"', "must differ from llm.provider_id"),
+            ('[codex]\nprovider_id = "openai-codex"', "dsh's own Codex route"),
+            ('[codex]\nprovider_id = "Codex"', "lowercase hyphenated"),
+            ('[codex]\nbase_url = "chatgpt.com"', "codex.base_url must be an http"),
+            ('[codex]\ndefault_model = "z"\n[[codex.models]]\nid = "a"', "not one of codex.models"),
+            ("codex = 1", "must be a table"),
+        ]:
+            text = CONFIG + "\n" + extra + "\n" if extra.startswith("[") else extra + "\n" + CONFIG
+            if "not both" not in message:
+                text = text.replace('default_model = "big"', "")
+            with self.subTest(extra=extra), self.assertRaisesRegex(config_mod.ConfigError, message):
+                parse(text)
+
+
+# Catalog models as pi-ai 1.7 describes them.
+CODEX_CATALOG = [
+    # GPT-5.6: off left out (effort none), xhigh and max mapped.
+    {"id": "gpt-5.6-sol", "name": "GPT-5.6 Sol", "reasoning": True, "contextWindow": 272000, "maxTokens": 128000,
+     "input": ["text", "image"], "thinkingLevelMap": {"xhigh": "xhigh", "max": "max", "minimal": "low"}},
+    # GPT-6.2: off not offered.
+    {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "reasoning": True, "contextWindow": 500000, "maxTokens": 128000,
+     "input": ["text", "image"], "thinkingLevelMap": {"off": None, "minimal": "low", "low": "low", "medium": "medium",
+                                                      "high": "high", "xhigh": "xhigh", "max": "max"}},
+    {"id": "plain", "name": "Plain", "reasoning": False, "contextWindow": 1000, "maxTokens": 100, "input": ["text"],
+     "thinkingLevelMap": {}},
+]
+
+
+class CodexCatalogTest(unittest.TestCase):
+    def codex(self, models=(), default_model="") -> config_mod.CodexConfig:
+        return config_mod.CodexConfig("https://chatgpt.com/backend-api", "mu-dsh-codex", "ChatGPT", default_model, tuple(models))
+
+    def test_efforts_spell_out_pi_ais_defaults(self):
+        self.assertEqual(
+            codexcatalog.efforts(CODEX_CATALOG[0]),
+            {"off": "none", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+        )
+        self.assertEqual(
+            codexcatalog.efforts(CODEX_CATALOG[1]),
+            {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+        )
+        self.assertIs(codexcatalog.efforts(CODEX_CATALOG[2]), False)
+        # xhigh and max are pi-ai's opt-in levels; the base levels are offered unless mapped to null.
+        self.assertEqual(
+            codexcatalog.efforts({"reasoning": True, "thinkingLevelMap": {"minimal": None, "off": "minimal"}}),
+            {"off": "minimal", "low": "low", "medium": "medium", "high": "high"},
+        )
+
+    def test_resolve(self):
+        everything = codexcatalog.resolve(self.codex(), CODEX_CATALOG)
+        self.assertEqual([m["id"] for m in everything], ["gpt-5.6-sol", "gpt-6.2-sol", "plain"])
+        self.assertEqual(everything[1], {
+            "id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "contextWindow": 500000, "maxTokens": 128000,
+            "input": ["text", "image"], "reasoningEfforts": codexcatalog.efforts(CODEX_CATALOG[1]),
+        })
+        listed = codexcatalog.resolve(self.codex([{"id": "gpt-6.2-sol", "contextWindow": 1000000}], "gpt-6.2-sol"), CODEX_CATALOG)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual((listed[0]["contextWindow"], listed[0]["maxTokens"]), (1000000, 128000))
+        new = {"id": "gpt-7", "contextWindow": 1, "maxTokens": 1, "reasoningEfforts": {"high": "high"}}
+        self.assertEqual(codexcatalog.resolve(self.codex([new]), CODEX_CATALOG), [{"name": "gpt-7", "input": ["text"], **new}])
+        with self.assertRaisesRegex(codexcatalog.CodexCatalogError, "'gpt-7' is not in .* must set context_window"):
+            codexcatalog.resolve(self.codex([{"id": "gpt-7", "contextWindow": 1}]), CODEX_CATALOG)
+        with self.assertRaisesRegex(codexcatalog.CodexCatalogError, "default_model 'gpt-9' is not a Codex model"):
+            codexcatalog.resolve(self.codex(default_model="gpt-9"), CODEX_CATALOG)
+        with self.assertRaisesRegex(codexcatalog.CodexCatalogError, "no chat models"):
+            codexcatalog.resolve(self.codex(), [])
+
+    def fake_dsh(self, root: Path, exports: dict | None = None) -> Path:
+        """dsh -> dsh-base -> dsh-llm-pi-ai -> pi-ai, laid out as npm installs them."""
+        modules = root / "lib" / "node_modules" / "@deepseek-ai" / "dsh" / "node_modules"
+
+        def package(path: Path, name: str, extra: dict | None = None) -> Path:
+            path.mkdir(parents=True)
+            (path / "package.json").write_text(json.dumps({"name": name, "version": "1.0.0", "type": "module", "main": "index.js", **(extra or {})}))
+            (path / "index.js").write_text("export {}\n")
+            return path
+
+        dsh = package(modules.parent, "@deepseek-ai/dsh")
+        package(modules / "@deepseek-ai" / "dsh-base", "@deepseek-ai/dsh-base")
+        package(modules / "@deepseek-ai" / "dsh-llm-pi-ai", "@deepseek-ai/dsh-llm-pi-ai")
+        pi = package(modules / "@earendil-works" / "pi-ai", "@earendil-works/pi-ai", {
+            "exports": exports if exports is not None else {".": {"import": "./index.js"}, "./providers/*": {"import": "./dist/providers/*.js"}},
+        })
+        (pi / "dist" / "providers").mkdir(parents=True)
+        models = {m["id"]: {**m, "api": "openai-codex-responses", "type": "chat"} for m in CODEX_CATALOG}
+        (pi / "dist" / "providers" / "openai-codex.models.js").write_text(f"export const OPENAI_CODEX_MODELS = {json.dumps(models)}\n")
+        return dsh
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_reads_the_catalog_dsh_resolves(self):
+        with tempfile.TemporaryDirectory() as d:
+            dsh = self.fake_dsh(Path(d) / "good")
+            catalog = codexcatalog.CodexCatalog()
+            models = catalog.models(self.codex(), dsh, "node")
+            self.assertEqual([m["id"] for m in models], ["gpt-5.6-sol", "gpt-6.2-sol", "plain"])
+            self.assertEqual(models[0]["reasoningEfforts"]["off"], "none")
+            shutil.rmtree(dsh / "node_modules" / "@earendil-works")
+            self.assertEqual(catalog.read(dsh, "node")[1]["id"], "gpt-6.2-sol", "read once per install")
+            with self.assertRaisesRegex(codexcatalog.CodexCatalogError, "pi-ai"):
+                catalog.read(self.fake_dsh(Path(d) / "old", exports={".": "./index.js"}), "node")
+            with self.assertRaisesRegex(codexcatalog.CodexCatalogError, "dsh-base"):
+                catalog.read(Path(d), "node")
+
 
 class ManagedTest(unittest.TestCase):
     def test_layers_are_valid_yaml_for_node(self):
@@ -148,10 +322,27 @@ class ManagedTest(unittest.TestCase):
         self.assertEqual(provider["apiKeyEnv"], "MUDSH_LLM_KEY")
         self.assertEqual(provider["compat"], {"thinkingFormat": "qwen"})
         self.assertEqual(parsed[1]["config"], {"provider": "mu-dsh", "model": "big"})
-        self.assertEqual(parse_yaml(managed.policy_text()), managed.policy_entries())
+        self.assertEqual(parse_yaml(managed.policy_text(parse())), managed.policy_entries(parse()))
         bundle = json.loads(managed.bundle_manifest({"mu-dsh-files": "1.2.3", "@site/extra": "0.1.0"}))
         self.assertEqual(bundle["dsh"], {"bundle": {"patch": "cordis.patch.yml"}})
         self.assertEqual(bundle["dependencies"], {"mu-dsh-files": "1.2.3", "@site/extra": "0.1.0"})
+
+    def test_codex_provider_and_default(self):
+        models = codexcatalog.resolve(CodexCatalogTest().codex(), CODEX_CATALOG)
+        cfg = parse(CONFIG + "\n[codex]\n")
+        parsed = parse_yaml(managed.defaults_text(cfg, [], models))
+        providers = parsed[0]["config"]["providers"]
+        self.assertEqual(list(providers), ["mu-dsh", "mu-dsh-codex"])
+        self.assertEqual(providers["mu-dsh-codex"], {
+            "displayName": "ChatGPT (Codex)",
+            "api": "openai-responses",
+            "baseURL": "http://127.0.0.1:8401/codex/v1",
+            "apiKeyEnv": "MUDSH_LLM_KEY",
+            "models": models,
+        })
+        self.assertEqual(parsed[1]["config"], {"provider": "mu-dsh", "model": "big"})
+        cfg = parse(CONFIG.replace('default_model = "big"', "") + '\n[codex]\ndefault_model = "gpt-6.2-sol"\n')
+        self.assertEqual(managed.defaults_entries(cfg, [], models)[1]["config"], {"provider": "mu-dsh-codex", "model": "gpt-6.2-sol"})
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_env_block_parses_like_node(self):
@@ -195,25 +386,21 @@ class UsersTest(unittest.TestCase):
         shutil.rmtree(self.dir)
 
     def test_add_allocates_ports_and_persists(self):
-        u = self.store.add("alice", 20000)
-        self.assertEqual((u.port, self.store.add("bob", 20000).port), (20000, 20001))
+        u = self.store.add("alice", 20000, "h1", owned=True)
+        self.assertEqual((u.port, self.store.add("bob", 20000, "h2", owned=False).port), (20000, 20001))
         self.assertTrue(u.llm_key.startswith("mudsh-"))
         self.assertEqual(oct(os.stat(self.dir / "users.json").st_mode & 0o777), "0o600")
         with self.assertRaises(UserError):
-            self.store.add("alice", 20000)
+            self.store.add("alice", 20000, "h3", owned=True)
         self.store.set_enabled("alice", False)
-        self.assertFalse(self.store.load()["alice"].enabled)
+        self.store.set_password_hash("alice", "h4")
+        self.assertEqual(self.store.load()["alice"], User("alice", 20000, u.llm_key, "h4", True, enabled=False))
+        self.assertFalse(self.store.load()["bob"].owned)
         self.store.remove("alice")
         self.assertEqual(list(self.store.load()), ["bob"])
 
-    def test_ignores_fields_from_older_versions(self):
-        (self.dir / "users.json").write_text(json.dumps(
-            {"version": 1, "users": {"alice": {"port": 20000, "llm_key": "k", "enabled": True, "password_hash": "old"}}}
-        ))
-        self.assertEqual(self.store.load()["alice"], User("alice", 20000, "k", True))
-
     def test_allocate_port_fills_gaps(self):
-        users = {n: User(n, p, "") for n, p in [("a", 20000), ("b", 20002)]}
+        users = {n: User(n, p, "", "", True) for n, p in [("a", 20000), ("b", 20002)]}
         self.assertEqual(allocate_port(users, 20000), 20001)
 
 
@@ -224,41 +411,76 @@ class FakeRunner:
         self.calls: list[tuple[list[str], str | None]] = []
         self.codes = codes or {}
 
-    def __call__(self, cmd, input=None, **_kw):
-        self.calls.append((cmd, input))
+    def __call__(self, cmd, **_kw):
+        self.calls.append(cmd)
         return subprocess.CompletedProcess(cmd, self.codes.get(cmd[0], 0), "", "boom")
-
-    @property
-    def commands(self) -> list[str]:
-        return [c[0] for c, _ in self.calls]
 
 
 class AccountsTest(unittest.TestCase):
-    def test_create_runs_useradd_then_chpasswd(self):
+    def test_create_runs_useradd_only(self):
         run = FakeRunner()
-        Accounts(run=run).create("newuser-xyz", "s3cret pass")
-        self.assertEqual(run.calls[0][0], ["useradd", "--create-home", "--shell", "/bin/bash", "--comment", "mu-dsh user", "newuser-xyz"])
-        self.assertEqual(run.calls[1], (["chpasswd"], "newuser-xyz:s3cret pass\n"))
+        Accounts(run=run).create("newuser-xyz")
+        # No password: useradd leaves it locked, and the web password is mu-dsh's own.
+        self.assertEqual(run.calls, [["useradd", "--create-home", "--shell", "/bin/bash", "--comment", "mu-dsh user", "newuser-xyz"]])
 
     def test_create_refuses_existing_accounts(self):
         run = FakeRunner()
         me = pwd.getpwuid(os.getuid()).pw_name
         for name in (me, "root"):
             with self.subTest(name=name), self.assertRaisesRegex(AccountError, "already exists"):
-                Accounts(run=run).create(name, "pw")
+                Accounts(run=run).create(name)
         self.assertEqual(run.calls, [])
 
-    def test_create_validates_input(self):
+    def test_create_validates_names(self):
         accounts = Accounts(run=FakeRunner())
-        for name, password in (("../evil", "pw"), ("Bob", "pw"), ("newuser-xyz", ""), ("newuser-xyz", "a\nb")):
-            with self.subTest(name=name, password=password), self.assertRaises(AccountError):
-                accounts.create(name, password)
+        for name in ("../evil", "Bob", ""):
+            with self.subTest(name=name), self.assertRaises(AccountError):
+                accounts.create(name)
 
-    def test_create_rolls_back_when_password_fails(self):
-        run = FakeRunner({"chpasswd": 1})
-        with self.assertRaisesRegex(AccountError, "chpasswd failed"):
-            Accounts(run=run).create("newuser-xyz", "pw")
-        self.assertEqual(run.commands, ["useradd", "chpasswd", "userdel"])
+    def test_create_reports_useradd_failures(self):
+        with self.assertRaisesRegex(AccountError, "useradd failed"):
+            Accounts(run=FakeRunner({"useradd": 1})).create("newuser-xyz")
+
+    def test_uid_range_from_login_defs(self):
+        with tempfile.TemporaryDirectory() as d:
+            defs = Path(d) / "login.defs"
+            self.assertEqual(accounts_mod.uid_range(defs), (1000, 60000), "defaults without the file")
+            defs.write_text("# comment\nUID_MIN   2000\nUID_MAX\t 3000\nGID_MIN 5\nUID_MAX nonsense\n")
+            self.assertEqual(accounts_mod.uid_range(defs), (2000, 3000))
+
+    def test_check_adoptable(self):
+        with self.assertRaisesRegex(AccountError, "refusing to manage root"):
+            Accounts().check_adoptable("root")
+        with self.assertRaisesRegex(AccountError, "no Unix account"):
+            Accounts().check_adoptable("no-such-user-xyz")
+        me = pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory() as d:
+            defs = Path(d) / "login.defs"
+            defs.write_text(f"UID_MIN {me.pw_uid + 1}\n")
+            with self.assertRaisesRegex(AccountError, "is a system account"):
+                Accounts(login_defs=defs).check_adoptable(me.pw_name)
+            defs.write_text(f"UID_MIN {me.pw_uid}\nUID_MAX {me.pw_uid}\n")
+            accounts = Accounts(login_defs=defs)
+            dsh = Path(me.pw_dir) / ".dsh"
+            if os.path.lexists(dsh):
+                with self.assertRaisesRegex(AccountError, "already has"):
+                    accounts.check_adoptable(me.pw_name)
+            else:
+                privileged = accounts.group_names(accounts.lookup(me.pw_name)) & accounts_mod.PRIVILEGED_GROUPS
+                if privileged:
+                    with self.assertRaisesRegex(AccountError, "--allow-privileged"):
+                        accounts.check_adoptable(me.pw_name)
+                self.assertEqual(accounts.check_adoptable(me.pw_name, allow_privileged=True).name, me.pw_name)
+
+    def test_privileged_groups_need_allowing(self):
+        accounts = Accounts()
+        account = Account("x", 1000, 1000, (1000,), "/nonexistent", "/bin/sh")
+        accounts.lookup = lambda name: account
+        accounts.group_names = lambda account: {"users", "docker", "sudo"}
+        accounts.login_defs = Path("/nonexistent")
+        with self.assertRaisesRegex(AccountError, "x is in docker, sudo"):
+            accounts.check_adoptable("x")
+        self.assertIs(accounts.check_adoptable("x", allow_privileged=True), account)
 
     def test_delete_skips_missing_accounts_and_refuses_root(self):
         run = FakeRunner()
@@ -272,15 +494,33 @@ class AccountsTest(unittest.TestCase):
 class FakeAccounts:
     def __init__(self):
         self.log: list[tuple] = []
+        self.refuse: str | None = None  # why check_adoptable refuses, if it does
+        self.gone: set[str] = set()  # accounts deleted behind mu-dsh's back
 
-    def create(self, name, password):
-        self.log.append(("create", name, password))
+    def create(self, name):
+        self.log.append(("create", name))
 
     def delete(self, name):
         self.log.append(("delete", name))
 
-    def set_password(self, name, password):
-        self.log.append(("set_password", name, password))
+    def check_adoptable(self, name, allow_privileged=False):
+        self.log.append(("check_adoptable", name, allow_privileged))
+        if self.refuse:
+            raise AccountError(self.refuse)
+        return self.lookup(name)
+
+    def lookup(self, name):
+        if name in self.gone:
+            raise AccountError(f"no Unix account named {name!r}")
+        return Account(name, 1001, 1001, (1001,), f"/home/{name}", "/bin/bash")
+
+
+class FakeProvisioner:
+    def __init__(self):
+        self.deleted: list[str] = []
+
+    def delete_dsh_home(self, account):
+        self.deleted.append(account.dsh_home)
 
 
 class FakePidFile:
@@ -298,6 +538,7 @@ class UserAdminTest(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
         self.store = UserStore(self.dir / "users.json", self.dir / "users.lock")
         self.accounts = FakeAccounts()
+        self.provisioner = FakeProvisioner()
         self.state_file = StateFile(self.dir / "gateway.json")
         self.said: list[str] = []
 
@@ -306,73 +547,125 @@ class UserAdminTest(unittest.TestCase):
 
     def admin(self, running: bool = True) -> UserAdmin:
         self.pid = FakePidFile(running)
-        return UserAdmin(self.store, self.accounts, self.pid, self.state_file, say=self.said.append, sleep=lambda _: None)
+        return UserAdmin(
+            self.store, self.accounts, self.provisioner, self.pid, self.state_file, say=self.said.append, sleep=lambda _: None
+        )
 
-    def test_add_creates_account_and_entry(self):
+    def test_create_makes_account_and_entry(self):
         admin = self.admin()
-        user = admin.add("alice", "pw", 20000)
-        self.assertEqual(self.accounts.log, [("create", "alice", "pw")])
+        user = admin.create("alice", "pw", 20000)
+        self.assertEqual(self.accounts.log, [("create", "alice")])
         self.assertEqual(self.store.load()["alice"], user)
+        self.assertTrue(user.owned)
+        self.assertTrue(passwords.verify("pw", user.password_hash))
         self.assertEqual(self.pid.reloads, 1)
         with self.assertRaisesRegex(UserError, "already managed"):
-            admin.add("alice", "pw", 20000)
-        self.assertEqual(len(self.accounts.log), 1, "no second account for a managed name")
+            admin.create("alice", "pw", 20000)
+        with self.assertRaises(passwords.PasswordError):
+            admin.create("bob", "two\nlines", 20000)
+        self.assertEqual(len(self.accounts.log), 1, "no second account for a managed name, none for a bad password")
 
-    def test_remove_waits_for_daemon_then_deletes_account(self):
+    def test_add_serves_an_existing_account(self):
         admin = self.admin()
-        admin.add("alice", "pw", 20000)
+        user = admin.add("carol", "pw", 20000, allow_privileged=True)
+        self.assertEqual(self.accounts.log, [("check_adoptable", "carol", True)], "nothing created")
+        self.assertFalse(user.owned)
+        self.assertTrue(passwords.verify("pw", user.password_hash))
+        self.accounts.refuse = "dave already has /home/dave/.dsh"
+        with self.assertRaisesRegex(AccountError, "already has"):
+            admin.add("dave", "pw", 20000)
+        self.assertNotIn("dave", self.store.load())
+        with self.assertRaisesRegex(UserError, "already managed"):
+            admin.add("carol", "pw", 20000)
+
+    def test_delete_waits_for_daemon_then_deletes_account(self):
+        admin = self.admin()
+        admin.create("alice", "pw", 20000)
         self.state_file.write({"users": {}}, "nonexistent-group")  # the daemon already dropped alice
-        admin.remove("alice")
+        admin.delete("alice")
         self.assertEqual(self.accounts.log[-1], ("delete", "alice"))
         self.assertNotIn("alice", self.store.load())
+        self.assertEqual(self.provisioner.deleted, [], "userdel takes the home, ~/.dsh included")
 
-    def test_remove_gives_up_waiting(self):
+    def test_delete_gives_up_waiting(self):
         admin = self.admin()
         admin.release_timeout = 1.0
-        admin.add("alice", "pw", 20000)
+        admin.create("alice", "pw", 20000)
         self.state_file.write({"users": {"alice": {}}}, "nonexistent-group")  # daemon never releases
-        admin.remove("alice")
+        admin.delete("alice")
         self.assertEqual(self.accounts.log[-1], ("delete", "alice"))
         self.assertTrue(any("did not release" in line for line in self.said))
 
+    def test_remove_keeps_the_account_and_deletes_dsh_home(self):
+        admin = self.admin()
+        admin.add("carol", "pw", 20000)
+        admin.add("gone", "pw", 20000)
+        self.accounts.gone.add("gone")
+        self.state_file.write({"users": {}}, "nonexistent-group")
+        admin.remove("carol")
+        self.assertNotIn("carol", self.store.load())
+        self.assertEqual(self.provisioner.deleted, ["/home/carol/.dsh"])
+        self.assertNotIn(("delete", "carol"), self.accounts.log)
+        admin.remove("gone")  # an account deleted behind mu-dsh's back still leaves the registry
+        self.assertEqual((list(self.store.load()), self.provisioner.deleted), ([], ["/home/carol/.dsh"]))
+
+    def test_verbs_pair_with_who_made_the_account(self):
+        admin = self.admin()
+        admin.create("alice", "pw", 20000)
+        admin.add("carol", "pw", 20000)
+        with self.assertRaisesRegex(UserError, "use `user delete`"):
+            admin.remove("alice")
+        with self.assertRaisesRegex(UserError, "use `user remove`"):
+            admin.delete("carol")
+        self.assertEqual(sorted(self.store.load()), ["alice", "carol"])
+        self.assertEqual(self.provisioner.deleted, [])
+        self.assertNotIn(("delete", "carol"), self.accounts.log)
+
     def test_password_change_needs_no_reload(self):
         admin = self.admin()
-        admin.add("alice", "pw", 20000)
-        admin.set_password("alice", "pw2")
-        self.assertEqual(self.accounts.log[-1], ("set_password", "alice", "pw2"))
+        admin.create("alice", "pw", 20000)
+        admin.set_password("alice", "pw2")  # an administrator's choice: no length rule
+        self.assertTrue(passwords.verify("pw2", self.store.load()["alice"].password_hash))
+        self.assertEqual(self.accounts.log, [("create", "alice")], "the Unix account is not involved")
         self.assertEqual(self.pid.reloads, 1)
         with self.assertRaises(UserError):
             admin.set_password("bob", "pw")
 
 
-class FakePam:
-    def __init__(self):
-        self.checked: list[str] = []
-        self.changed: list[tuple[str, str]] = []
+class PasswordsTest(unittest.TestCase):
+    def test_hash_and_verify(self):
+        stored = passwords.hash_password("s3cret pass", n=2**10)
+        self.assertTrue(stored.startswith("scrypt$1024$8$1$"))
+        self.assertNotEqual(stored, passwords.hash_password("s3cret pass", n=2**10), "salted")
+        self.assertTrue(passwords.verify("s3cret pass", stored))
+        for wrong in ("s3cret pas", "S3cret pass", ""):
+            self.assertFalse(passwords.verify(wrong, stored))
+        for broken in ("", "garbage", "bcrypt$1$2$3$4$5", "scrypt$x$8$1$AA==$AA==", "scrypt$1024$8$1$!!$!!"):
+            with self.subTest(broken=broken):
+                self.assertFalse(passwords.verify("s3cret pass", broken))
+        passwords.verify_nothing("anything")
 
-    def check(self, user, password):
-        self.checked.append(user)
-        return password == "right"
-
-    def change(self, user, current, new):
-        if len(new) < 8:
-            return "The password is shorter than 8 characters"
-        self.changed.append((user, new))
-        return None
+    def test_rules(self):
+        self.assertIsNone(passwords.check_new("alice", "long enough"))
+        self.assertIn("at least 8", passwords.check_new("alice", "short"))
+        self.assertIn("user name", passwords.check_new("alice-long", "Alice-Long"))
+        self.assertIn("one line", passwords.check_new("alice", "two\nlines here"))
+        self.assertIn("empty", passwords.check_new("alice", ""))
+        passwords.check("x")  # what an administrator may set
+        for bad in ("", "a\nb", "a\0b", "x" * 1025):
+            with self.subTest(bad=bad), self.assertRaises(passwords.PasswordError):
+                passwords.check(bad)
 
 
 class ControlServerTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.store = UserStore(self.dir / "users.json", self.dir / "users.lock")
-        self.store.add("alice", 20000)
-        self.store.add("bob", 20000)
+        self.store.add("alice", 20000, passwords.hash_password("right", n=2**10), owned=True)
+        self.store.add("bob", 20000, passwords.hash_password("right", n=2**10), owned=False)
         self.store.set_enabled("bob", False)
-        self.pam = FakePam()
         self.workspaces = WorkspaceRequests(Changes())
-        self.server = ControlServer(
-            self.dir / "control.sock", self.store, self.pam, self.workspaces, refusal_delay=0, workspace_timeout=5
-        )
+        self.server = ControlServer(self.dir / "control.sock", self.store, self.workspaces, refusal_delay=0, workspace_timeout=5)
         self.server.start("nonexistent-group")
 
     def tearDown(self):
@@ -387,7 +680,7 @@ class ControlServerTest(unittest.TestCase):
             s.sendall(raw)
             return json.loads(s.makefile().readline())
 
-    def test_only_managed_enabled_users_reach_pam(self):
+    def test_only_managed_enabled_users_sign_in(self):
         def ask(user, password):
             return self.ask(json.dumps({"user": user, "password": password}).encode() + b"\n")["ok"]
 
@@ -396,8 +689,18 @@ class ControlServerTest(unittest.TestCase):
         self.assertFalse(ask("bob", "right"))  # disabled
         self.assertFalse(ask("root", "right"))  # not managed
         self.assertFalse(ask("alice", ""))
-        self.assertEqual(self.pam.checked, ["alice", "alice"])
+        self.assertFalse(ask("alice", "right" + "x" * 5000))
         self.assertEqual(oct(os.stat(self.dir / "control.sock").st_mode & 0o777), "0o660")
+
+    def test_refusals_wait(self):
+        waits = []
+        self.server.sleep = waits.append
+        self.server.refusal_delay = 2.0
+        self.assertTrue(self.server.check("alice", "right"))
+        self.assertEqual(waits, [])
+        for user, password in (("alice", "wrong"), ("bob", "right"), ("nobody", "x")):
+            self.assertFalse(self.server.check(user, password))
+        self.assertEqual(waits, [2.0, 2.0, 2.0])
 
     def test_change_password(self):
         def change(user, current, new):
@@ -405,14 +708,14 @@ class ControlServerTest(unittest.TestCase):
             return self.ask(raw.encode() + b"\n")
 
         self.assertEqual(change("alice", "wrong", "new-password"), {"ok": False, "error": "The current password is wrong."})
-        # PAM's own complaint reaches the user; mu-dsh adds no rules of its own.
-        self.assertEqual(change("alice", "right", "short"), {"ok": False, "error": "The password is shorter than 8 characters"})
+        self.assertEqual(change("alice", "right", "short"), {"ok": False, "error": "The password must have at least 8 characters."})
         self.assertIn("differ", change("alice", "right", "right")["error"])
         self.assertIn("one line", change("alice", "right", "two\nlines")["error"])
         self.assertFalse(change("bob", "right", "new-password")["ok"])  # disabled
-        self.assertEqual(self.pam.changed, [])
+        self.assertTrue(passwords.verify("right", self.store.load()["alice"].password_hash), "refusals change nothing")
         self.assertEqual(change("alice", "right", "new-password"), {"ok": True})
-        self.assertEqual(self.pam.changed, [("alice", "new-password")])
+        self.assertTrue(passwords.verify("new-password", self.store.load()["alice"].password_hash))
+        self.assertTrue(self.ask(json.dumps({"user": "alice", "password": "new-password"}).encode() + b"\n")["ok"])
 
     def test_workspace_requests_wait_for_the_daemon(self):
         import threading
@@ -483,7 +786,7 @@ class UserFilesTest(unittest.TestCase):
         self.provisioner.apply(Provision(
             account=self.account,
             env_block=managed.env_block(key, env),
-            home_patch=managed.policy_text(),
+            home_patch=managed.policy_text(parse()),
             dsh=FAKE_DSH,
             env=(("DSH_HOME", str(self.dsh)), ("PATH", "/usr/bin:/bin")),
             recovery=recovery,
@@ -577,17 +880,25 @@ class UserFilesTest(unittest.TestCase):
         self.assertIn("MY_VAR=1", env)
         self.assertNotIn("=old", env)
 
-    def test_home_patch_is_policy_and_backs_up_the_users_file_once(self):
-        self.dsh.mkdir()
+    def test_delete_dsh_home_takes_only_dsh(self):
+        self.apply()
+        outside = self.home / "notes.txt"
+        outside.write_text("mine")
+        (self.dsh / "link-out").symlink_to(outside)
+        (self.home / "projects").mkdir()
+        self.provisioner.delete_dsh_home(self.account)
+        self.assertFalse(os.path.lexists(self.dsh))
+        self.assertEqual((outside.read_text(), sorted(p.name for p in self.home.iterdir())), ("mine", ["notes.txt", "projects"]))
+        self.provisioner.delete_dsh_home(self.account)  # nothing left: fine
+
+    def test_home_patch_is_policy(self):
+        self.apply()
         home_patch = self.dsh / "cordis.patch.yml"
+        self.assertEqual(home_patch.read_text(), managed.policy_text(parse()))
         home_patch.write_text("- id: mine\n")
         self.apply()
-        self.assertEqual(home_patch.read_text(), managed.policy_text())
-        self.assertEqual((self.dsh / "cordis.patch.yml.pre-mu-dsh").read_text(), "- id: mine\n")
-        home_patch.write_text("- id: mine-again\n")
-        self.apply()
-        self.assertEqual(home_patch.read_text(), managed.policy_text())
-        self.assertEqual((self.dsh / "cordis.patch.yml.pre-mu-dsh").read_text(), "- id: mine\n")
+        self.assertEqual(home_patch.read_text(), managed.policy_text(parse()))
+        self.assertEqual(sorted(p.name for p in self.dsh.glob("cordis.patch.yml*")), ["cordis.patch.yml"])
 
 
 class SiteLayersTest(unittest.TestCase):
@@ -713,6 +1024,38 @@ class SiteLayersTest(unittest.TestCase):
         self.assertNotEqual(self.sites().write(parse()).digest, second)
 
 
+class DshInstallerTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_check_node(self):
+        node = os.path.realpath(shutil.which("node"))
+        self.assertRegex(dshinstall.check_node(node), r"^\d+\.\d+\.\d+$")
+        with self.assertRaisesRegex(InstallError, "is not an executable file"):
+            dshinstall.check_node("/nonexistent/node")
+        with self.assertRaisesRegex(InstallError, "does not run"):
+            dshinstall.check_node("/bin/false")
+        with tempfile.TemporaryDirectory() as d:
+            old = Path(d) / "node"
+            old.write_text("#!/bin/sh\necho 22.9.0\n")
+            old.chmod(0o755)
+            with self.assertRaisesRegex(InstallError, "is Node.js 22.9.0; mu-dsh needs 23.6"):
+                dshinstall.check_node(str(old))
+
+    def test_launcher_runs_the_current_dsh_on_the_configured_node(self):
+        with tempfile.TemporaryDirectory() as d:
+            installer = DshInstaller(Path(d) / "dsh", Path(d) / "cache")
+            installer.write_launcher("1.2.3", "/opt/my node/bin/node")
+            text = installer.launcher.read_text()
+            entry = installer.entry_script("1.2.3")
+            self.assertIn(f"exec '/opt/my node/bin/node' '{entry}' \"$@\"\n", text)
+            self.assertEqual(oct(installer.launcher.stat().st_mode & 0o777), "0o755")
+            fake_node = Path(d) / "node"
+            fake_node.write_text('#!/bin/sh\necho "ran $1 with $2 $3"; command -v node\n')
+            fake_node.chmod(0o755)
+            installer.write_launcher("1.2.3", str(fake_node))
+            out = subprocess.run([str(installer.launcher), "a b", "c"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out, f"ran {entry} with a b c\n{fake_node}\n", "node's directory comes first on PATH")
+
+
 class SpecBuilderTest(unittest.TestCase):
     class FakeHostNames:
         def authorities(self):
@@ -724,7 +1067,7 @@ class SpecBuilderTest(unittest.TestCase):
         me = pwd.getpwuid(os.getuid())
         account = Account("alice", me.pw_uid, me.pw_gid, (), "/home/alice", "/bin/bash")
         builder = supervisor.SpecBuilder(DshInstaller(Path("/opt/dsh"), Path("/tmp")), self.FakeHostNames())
-        return builder.build(cfg, User("alice", 20000, "k"), account, "/usr/bin/node", Layers(digest="d"), mode)
+        return builder.build(cfg, User("alice", 20000, "k", "", True), account, "/usr/bin/node", Layers(digest="d"), mode)
 
     def test_recovery_runs_the_recovery_profile_from_dsh_home(self):
         normal = self.build(parse())
@@ -739,7 +1082,7 @@ class SpecBuilderTest(unittest.TestCase):
         spec = self.build(parse())
         self.assertEqual(spec.argv[2:4], ("--profile", "web"))
         self.assertNotIn("--patch", spec.argv)
-        self.assertEqual(spec.provision.home_patch, managed.policy_text())
+        self.assertEqual(spec.provision.home_patch, managed.policy_text(parse()))
         self.assertEqual(spec.provision.dsh, spec.argv[:2])
 
     def test_env_goes_to_dotenv_or_launch_environment(self):
@@ -927,7 +1270,7 @@ class SupervisorTest(unittest.TestCase):
 class StateTest(unittest.TestCase):
     def test_render_and_write(self):
         cfg = parse()
-        users = {"alice": User("alice", 20000, "k")}
+        users = {"alice": User("alice", 20000, "k", "h", True)}
         status = {"alice": {"up": True, "token": "t", "error": None, "mode": "recovery"}}
         payload = state.render(cfg, users, "sec", "/run/mu-dsh/control.sock", status)
         self.assertEqual(
@@ -935,7 +1278,14 @@ class StateTest(unittest.TestCase):
             {"port": 20000, "llm_key": "k", "enabled": True, "up": True, "token": "t", "error": None, "mode": "recovery"},
         )
         self.assertEqual(payload["control_socket"], "/run/mu-dsh/control.sock")
+        self.assertNotIn('"h"', json.dumps(payload), "the password hash stays in root-only users.json")
         self.assertEqual(payload["relay"]["upstream"], "https://llm.example/v1")
+        self.assertEqual(payload["node"], "/opt/node/bin/node", "the gateway runs on the configured node")
+        self.assertIsNone(payload["relay"]["codex"])
+        with_codex = state.render(parse(CONFIG + "\n[codex]\n"), users, "sec", "/s", status, "/var/lib/mu-dsh-gateway/codex.json")
+        self.assertEqual(with_codex["relay"]["codex"], {
+            "upstream": "https://chatgpt.com/backend-api", "credentials": "/var/lib/mu-dsh-gateway/codex.json",
+        })
         with tempfile.TemporaryDirectory() as d:
             state_file = StateFile(Path(d) / "gateway.json")
             state_file.write(payload, "nonexistent-group")
@@ -943,6 +1293,60 @@ class StateTest(unittest.TestCase):
             self.assertEqual(oct(os.stat(state_file.path).st_mode & 0o777), "0o640")
             secret = SessionSecret(Path(d) / "secret")
             self.assertEqual(secret.get(), secret.get())
+
+
+class CodexSignInTest(unittest.TestCase):
+    """`mu-dsh codex ...` drives the gateway's own tool; unprivileged here, so it runs as us."""
+
+    SCRIPT = ROOT / "gateway" / "src" / "codexcli.ts"
+
+    @staticmethod
+    def access(claims: dict) -> str:
+        part = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        return f"e30.{part}.sig"
+
+    def run_captured(self, sign_in: codexauth.CodexSignIn, command: str) -> tuple[int, str]:
+        """Run with fd 1 redirected, since the tool writes straight to the terminal."""
+        with tempfile.TemporaryFile("w+") as out:
+            saved = os.dup(1)
+            sys.stdout.flush()
+            os.dup2(out.fileno(), 1)
+            try:
+                status = sign_in.run(command, "node")
+            finally:
+                os.dup2(saved, 1)
+                os.close(saved)
+            out.seek(0)
+            return status, out.read()
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_status_and_logout_through_the_gateways_tool(self):
+        access = self.access({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct-1", "chatgpt_plan_type": "pro"},
+            "https://api.openai.com/profile": {"email": "team@example.com"},
+        })
+        credential = {"type": "oauth", "access": access, "refresh": "r", "expires": 1796281152416, "accountId": "acct-1"}
+        with tempfile.TemporaryDirectory() as d:
+            sign_in = codexauth.CodexSignIn(self.SCRIPT, Path(d) / "codex.json", "mu-dsh")
+            self.assertFalse(sign_in.signed_in())
+            self.assertEqual(self.run_captured(sign_in, "status"), (1, "not signed in to ChatGPT: run `mu-dsh codex login`\n"))
+            sign_in.credentials.write_text(json.dumps(credential))
+            self.assertTrue(sign_in.signed_in())
+            status, out = self.run_captured(sign_in, "status")
+            self.assertEqual(status, 0)
+            self.assertIn("account:  team@example.com (pro), id acct-1", out)
+            status, out = self.run_captured(sign_in, "logout")
+            self.assertEqual((status, out.splitlines()[0]), (0, "removed the ChatGPT sign-in; Codex requests fail until the next `mu-dsh codex login`"))
+            self.assertFalse(sign_in.signed_in())
+            self.assertEqual(self.run_captured(sign_in, "logout"), (0, "mu-dsh was not signed in to ChatGPT\n"))
+
+    def test_runs_unprivileged_as_the_caller(self):
+        sign_in = codexauth.CodexSignIn(Path("/x/codexcli.ts"), Path("/y/codex.json"), "mu-dsh")
+        if os.geteuid() == 0:
+            self.skipTest("as root it switches to the gateway's user")
+        self.assertEqual(sign_in._credentials(), {})
+        with self.assertRaisesRegex(codexauth.CodexAuthError, "cannot run /x/codexcli.ts"):
+            sign_in.run("status", "/nonexistent/node")
 
 
 if __name__ == "__main__":

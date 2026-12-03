@@ -18,9 +18,10 @@ import signal
 from control import state
 from control.accounts import AccountError, Accounts
 from control.changes import Changes
+from control.codexcatalog import CodexCatalog, CodexCatalogError
 from control.config import Config, ConfigError, ConfigFile
 from control.controlserver import ControlServer
-from control.dshinstall import DshInstaller, InstallError, find_node
+from control.dshinstall import DshInstaller, InstallError, check_node
 from control.pidfile import PidFile
 from control.sitelayers import Layers, SiteLayerError, SiteLayers
 from control.state import SessionSecret, StateFile
@@ -40,6 +41,8 @@ class Daemon:
         accounts: Accounts,
         installer: DshInstaller,
         site_layers: SiteLayers,
+        codex_catalog: CodexCatalog,
+        codex_credentials: str,
         specs: SpecBuilder,
         supervisor: Supervisor,
         changes: Changes,
@@ -54,6 +57,8 @@ class Daemon:
         self.accounts = accounts
         self.installer = installer
         self.site_layers = site_layers
+        self.codex_catalog = codex_catalog
+        self.codex_credentials = codex_credentials
         self.specs = specs
         self.supervisor = supervisor
         self.changes = changes
@@ -87,7 +92,7 @@ class Daemon:
                     self.reload_requested = False
                     try:
                         self.reload()
-                    except (ConfigError, InstallError, SiteLayerError) as e:
+                    except (ConfigError, InstallError, SiteLayerError, CodexCatalogError) as e:
                         log.error("reload failed, keeping the previous configuration: %s", e)
                 for request in self.workspaces.take():
                     self.carry_out(request)
@@ -107,11 +112,16 @@ class Daemon:
     def reload(self) -> None:
         """Read config and users, publish them, and make the processes match."""
         cfg = self.config_file.load()
-        node = find_node(cfg.dsh.node)
+        node = cfg.runtime.node
+        check_node(node)
         if not self.installer.is_installed(cfg.dsh.version):
             raise InstallError(f"dsh {cfg.dsh.version} is not installed; run `mu-dsh install-dsh`")
+        self.installer.write_launcher(cfg.dsh.version, node)
         users = self.users.load()
-        layers = self.site_layers.write(cfg)
+        codex_models = (
+            self.codex_catalog.models(cfg.codex, self.installer.package_dir(cfg.dsh.version), node) if cfg.codex else []
+        )
+        layers = self.site_layers.write(cfg, codex_models)
         self.modes = {name: mode for name, mode in self.modes.items() if name in users and users[name].enabled}
         desired = self._desired_specs(cfg, users, node, layers)
         self.cfg, self.current_users, self.node, self.layers = cfg, users, node, layers
@@ -141,7 +151,12 @@ class Daemon:
         """Write the current users and process status to gateway.json."""
         assert self.cfg is not None
         payload = state.render(
-            self.cfg, self.current_users, self.secret, str(self.control_server.path), self.supervisor.snapshot()
+            self.cfg,
+            self.current_users,
+            self.secret,
+            str(self.control_server.path),
+            self.supervisor.snapshot(),
+            self.codex_credentials,
         )
         self.state_file.write(payload, self.cfg.gateway.group)
 

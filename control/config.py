@@ -1,7 +1,8 @@
-"""Load and validate /etc/mu-dsh/config.toml."""
+"""Load and validate /etc/opt/mu-dsh/config.toml."""
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -45,9 +46,21 @@ class RelayConfig:
     listen: Listen
 
     @property
-    def base_url(self) -> str:
+    def origin(self) -> str:
         host = f"[{self.listen.host}]" if ":" in self.listen.host else self.listen.host
-        return f"http://{host}:{self.listen.port}/v1"
+        return f"http://{host}:{self.listen.port}"
+
+    @property
+    def base_url(self) -> str:
+        return f"{self.origin}/v1"
+
+    @property
+    def codex_base_url(self) -> str:
+        return f"{self.origin}/codex/v1"
+
+    @property
+    def deepseek_tools_url(self) -> str:
+        return f"{self.origin}/deepseek/v1/tools"
 
 
 @dataclass(frozen=True)
@@ -55,10 +68,17 @@ class DshConfig:
     version: str
     npm_registry: str
     port_base: int
-    node: str  # empty: find on PATH
     extra_args: tuple[str, ...]
     allow_scripts: tuple[str, ...]
     env: tuple[tuple[str, str], ...] = ()  # [dsh.env], in file order
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Node.js, by absolute path: mu-dsh runs everything Node with these, never from PATH."""
+
+    node: str
+    npm: str
 
 
 @dataclass(frozen=True)
@@ -71,14 +91,46 @@ class LlmConfig:
     default_model: str
     models: tuple[dict, ...] = field(default_factory=tuple)
     compat: dict | None = None
+    default_explicit: bool = False  # default_model was set, rather than the first model
+
+
+@dataclass(frozen=True)
+class CodexConfig:
+    """One ChatGPT sign-in shared through the relay (``mu-dsh codex login``)."""
+
+    base_url: str  # the Codex backend
+    provider_id: str
+    display_name: str
+    default_model: str  # empty: the default model is [llm]'s
+    models: tuple[dict, ...] = ()  # empty: every chat model of the installed dsh's Codex catalog
+
+
+@dataclass(frozen=True)
+class DeepseekConfig:
+    """DeepSeek's Search API for dsh's web_search tool, through the relay with the site's key."""
+
+    api_key: str
+    base_url: str  # the Search and Fetch API base; /search and /fetch are appended
+    send_original_question: bool  # also send the start of the user's prompt with each search
 
 
 @dataclass(frozen=True)
 class Config:
     gateway: GatewayConfig
     relay: RelayConfig
+    runtime: RuntimeConfig
     dsh: DshConfig
-    llm: LlmConfig
+    llm: LlmConfig | None  # at least one of llm and codex is set
+    codex: CodexConfig | None = None
+    deepseek: DeepseekConfig | None = None
+
+    @property
+    def default_provider(self) -> tuple[str, str]:
+        """The provider and model every user's dsh starts with."""
+        if self.codex and self.codex.default_model:
+            return self.codex.provider_id, self.codex.default_model
+        assert self.llm is not None  # parse() guarantees one or the other
+        return self.llm.provider_id, self.llm.default_model
 
     @property
     def public_host(self) -> str:
@@ -129,6 +181,13 @@ def _str_list(table: dict, key: str, where: str, default: list[str]) -> tuple[st
     return tuple(value)
 
 
+def _abs_path(table: dict, key: str, where: str) -> str:
+    value = _str(table, key, where)
+    if not os.path.isabs(value):
+        raise ConfigError(f"{where}.{key} must be an absolute path, got {value!r}")
+    return value
+
+
 def _http_url(value: str, where: str) -> str:
     parts = urlsplit(value)
     if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -158,8 +217,8 @@ def _env(table: dict) -> tuple[tuple[str, str], ...]:
     return tuple(env)
 
 
-def _model(raw: object, index: int) -> dict:
-    where = f"llm.models[{index}]"
+def _model(raw: object, index: int, section: str = "llm") -> dict:
+    where = f"{section}.models[{index}]"
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} must be a table")
     model: dict = {}
@@ -205,12 +264,14 @@ def parse(data: dict) -> Config:
     rl = _table(data, "relay")
     relay = RelayConfig(listen=Listen.parse(_str(rl, "listen", "relay", "127.0.0.1:8401"), "relay.listen"))
 
+    rt = _table(data, "runtime")
+    runtime = RuntimeConfig(node=_abs_path(rt, "node", "runtime"), npm=_abs_path(rt, "npm", "runtime"))
+
     d = _table(data, "dsh")
     dsh = DshConfig(
         version=_str(d, "version", "dsh"),
         npm_registry=_str(d, "npm_registry", "dsh", ""),
         port_base=_int(d, "port_base", "dsh", 20000),
-        node=_str(d, "node", "dsh", ""),
         extra_args=_str_list(d, "extra_args", "dsh", []),
         allow_scripts=_str_list(d, "allow_install_scripts", "dsh", DEFAULT_ALLOW_SCRIPTS),
         env=_env(d),
@@ -218,7 +279,33 @@ def parse(data: dict) -> Config:
     if not 1024 <= dsh.port_base <= 65000:
         raise ConfigError("dsh.port_base must be between 1024 and 65000")
 
-    l = _table(data, "llm")
+    if "llm" not in data and "codex" not in data:
+        raise ConfigError("configure an inference service: [llm], [codex], or both")
+    llm = _llm(_table(data, "llm")) if "llm" in data else None
+    codex = _codex(data["codex"], llm) if "codex" in data else None
+    if codex and codex.default_model and llm and llm.default_explicit:
+        raise ConfigError("set default_model in [llm] or in [codex], not both")
+    if codex and not llm and not codex.default_model:
+        raise ConfigError("codex.default_model is required without [llm]: it is everyone's default model")
+    deepseek = _deepseek(_table(data, "deepseek")) if "deepseek" in data else None
+    return Config(gateway=gateway, relay=relay, runtime=runtime, dsh=dsh, llm=llm, codex=codex, deepseek=deepseek)
+
+
+def _deepseek(d: dict) -> DeepseekConfig:
+    api_key = _str(d, "api_key", "deepseek")
+    if not api_key:
+        raise ConfigError("deepseek.api_key must not be empty")
+    original = d.get("send_original_question", False)
+    if not isinstance(original, bool):
+        raise ConfigError("deepseek.send_original_question must be true or false")
+    return DeepseekConfig(
+        api_key=api_key,
+        base_url=_http_url(_str(d, "base_url", "deepseek", "https://api.deepseek.com/v1/tools"), "deepseek.base_url"),
+        send_original_question=original,
+    )
+
+
+def _llm(l: dict) -> LlmConfig:
     raw_models = l.get("models", [])
     if not isinstance(raw_models, list) or not raw_models:
         raise ConfigError("llm.models must list at least one model ([[llm.models]] tables)")
@@ -227,26 +314,55 @@ def parse(data: dict) -> Config:
     default_model = _str(l, "default_model", "llm", ids[0])
     if default_model not in ids:
         raise ConfigError(f"llm.default_model {default_model!r} is not one of llm.models ({', '.join(ids)})")
-    provider_id = _str(l, "provider_id", "llm", "mu-dsh")
-    if not re.fullmatch(r"[a-z][a-z0-9-]*", provider_id):
-        raise ConfigError("llm.provider_id must be a lowercase hyphenated identifier")
     api = _str(l, "api", "llm", "openai-completions")
     if api not in ("openai-completions", "openai-responses", "anthropic-messages"):
         raise ConfigError("llm.api must be openai-completions, openai-responses or anthropic-messages")
     compat = l.get("compat")
     if compat is not None and not isinstance(compat, dict):
         raise ConfigError("llm.compat must be a table")
-    llm = LlmConfig(
+    return LlmConfig(
         base_url=_http_url(_str(l, "base_url", "llm"), "llm.base_url"),
         api_key=_str(l, "api_key", "llm", ""),
-        provider_id=provider_id,
+        provider_id=_provider_id(l, "llm", "mu-dsh"),
         display_name=_str(l, "display_name", "llm", "Company LLM"),
         api=api,
         default_model=default_model,
         models=models,
         compat=compat,
+        default_explicit="default_model" in l,
     )
-    return Config(gateway=gateway, relay=relay, dsh=dsh, llm=llm)
+
+
+def _provider_id(table: dict, where: str, default: str) -> str:
+    provider_id = _str(table, "provider_id", where, default)
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", provider_id):
+        raise ConfigError(f"{where}.provider_id must be a lowercase hyphenated identifier")
+    return provider_id
+
+
+def _codex(c: object, llm: LlmConfig | None) -> CodexConfig:
+    if not isinstance(c, dict):
+        raise ConfigError("[codex] must be a table")
+    provider_id = _provider_id(c, "codex", "mu-dsh-codex")
+    if llm and provider_id == llm.provider_id:
+        raise ConfigError(f"codex.provider_id must differ from llm.provider_id ({provider_id!r})")
+    if provider_id == "openai-codex":
+        # dsh's own route of that name signs in per user; this one goes through the relay.
+        raise ConfigError("codex.provider_id must not be openai-codex, dsh's own Codex route")
+    raw_models = c.get("models", [])
+    if not isinstance(raw_models, list):
+        raise ConfigError("codex.models must be [[codex.models]] tables")
+    models = tuple(_model(m, i, "codex") for i, m in enumerate(raw_models))
+    default_model = _str(c, "default_model", "codex", "")
+    if default_model and models and default_model not in [m["id"] for m in models]:
+        raise ConfigError(f"codex.default_model {default_model!r} is not one of codex.models")
+    return CodexConfig(
+        base_url=_http_url(_str(c, "base_url", "codex", "https://chatgpt.com/backend-api"), "codex.base_url"),
+        provider_id=provider_id,
+        display_name=_str(c, "display_name", "codex", "ChatGPT (Codex)"),
+        default_model=default_model,
+        models=models,
+    )
 
 
 def load(path: Path) -> Config:

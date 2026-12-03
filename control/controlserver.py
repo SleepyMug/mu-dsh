@@ -11,10 +11,10 @@ do. Protocol: one JSON line each way::
     -> {"op": "workspace", "user": "alice", "action": "restart" | "recover" | "reset"}
     <- {"ok": true}            (after the old dsh is stopped and gateway.json updated)
 
-Only managed, enabled users are served, so the socket cannot be used to test
-or change passwords of other accounts (root, system users). Workspace actions
-need no password: only the gateway, which has signed the user in, and root
-can connect.
+Passwords are the users' web passwords, checked against the hashes in
+users.json (passwords.py); only managed, enabled users can sign in. Every
+refusal takes the same time. Workspace actions need no password: only the
+gateway, which has signed the user in, and root can connect.
 """
 
 from __future__ import annotations
@@ -28,25 +28,17 @@ import socketserver
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable
 
-from control.accounts import AccountError, check_password
+from control import passwords
 from control.users import UserStore
 from control.workspace import ACTIONS, WorkspaceRequests
 
 log = logging.getLogger("mu-dsh.control")
 
 MAX_REQUEST_BYTES = 8192
-REFUSAL_DELAY = 2.0  # roughly pam_unix's failure delay, so refusals all look alike
+REFUSAL_DELAY = 2.0  # slows guessing; every refusal waits it, so they all look alike
 WORKSPACE_TIMEOUT = 60.0  # stopping a dsh takes at most ~10s; a reload may be ahead in line
-
-
-class Authenticator(Protocol):
-    def check(self, user: str, password: str) -> bool: ...
-
-    def change(self, user: str, current: str, new: str) -> str | None:
-        """Change the password under the site's rules; returns the reason it was refused, or None."""
-        ...
 
 
 class ControlServer:
@@ -54,7 +46,6 @@ class ControlServer:
         self,
         path: Path,
         users: UserStore,
-        authenticator: Authenticator,
         workspaces: WorkspaceRequests,
         *,
         refusal_delay: float = REFUSAL_DELAY,
@@ -63,7 +54,6 @@ class ControlServer:
     ):
         self.path = path
         self.users = users
-        self.authenticator = authenticator
         self.workspaces = workspaces
         self.workspace_timeout = workspace_timeout
         self.refusal_delay = refusal_delay
@@ -72,30 +62,31 @@ class ControlServer:
 
     def check(self, user: str, password: str) -> bool:
         record = self.users.load().get(user)
-        if record is None or not record.enabled or not password or len(password) > 1024:
+        password = password[: passwords.MAX_LENGTH + 1]  # longer is wrong anyway; bound the hashing
+        if record is None or not record.enabled:
+            passwords.verify_nothing(password)
+            ok = False
+        else:
+            ok = passwords.verify(password, record.password_hash)
+            log.info("sign-in check for %s: %s", user, "accepted" if ok else "refused")
+        if not ok:
             self.sleep(self.refusal_delay)
-            return False
-        ok = self.authenticator.check(user, password)
-        log.info("sign-in check for %s: %s", user, "accepted" if ok else "refused")
         return ok
 
     def change_password(self, user: str, current: str, new: str) -> str | None:
-        """Set a new Unix password after checking the current one. Password rules
-        come from PAM, as for passwd(1); returns its complaint, or None on success."""
+        """Set a new web password after checking the current one; returns why it
+        was refused, or None on success."""
         if not self.check(user, current):
             return "The current password is wrong."
         if new == current:
             return "The new password must differ from the current one."
-        try:
-            check_password(new)  # one line, no NULs: what PAM and the protocol can carry
-        except AccountError as e:
-            return str(e).capitalize() + "."
-        error = self.authenticator.change(user, current, new)
-        if error is None:
-            log.info("password changed for %s from the web", user)
-        else:
+        error = passwords.check_new(user, new)
+        if error is not None:
             log.info("password change for %s refused: %s", user, error)
-        return error
+            return error
+        self.users.set_password_hash(user, passwords.hash_password(new))
+        log.info("password changed for %s from the web", user)
+        return None
 
     def workspace(self, user: str, action: str) -> str | None:
         """Queue a workspace action and wait until the daemon has carried it out;

@@ -1,6 +1,7 @@
 """What mu-dsh contributes to every user's dsh, in three layers:
 
-* the ``mu-dsh-defaults`` bundle: the model provider and default model, and
+* the ``mu-dsh-defaults`` bundle: the model providers (the ``[llm]`` service
+  and, when configured, the shared ChatGPT sign-in) and default model, and
   mu-dsh's dsh plugins (the source tree's ``plugins/``, such as
   ``mu-dsh-files``). Bundles sit below the user's profile patch, so a user
   may change these in dsh's settings like any shipped default, or turn a
@@ -88,52 +89,79 @@ def to_yaml(value: object) -> str:
     return "\n".join(_emit(value, 0)) + "\n"
 
 
-def defaults_entries(config: Config, plugins: Sequence[str] = ()) -> list[dict]:
-    llm = config.llm
-    provider: dict = {
-        "displayName": llm.display_name,
-        "api": llm.api,
-        "baseURL": config.relay.base_url,
-        "apiKeyEnv": LLM_KEY_ENV,
-        "models": [dict(m) for m in llm.models],
-    }
-    if llm.compat:
-        provider["compat"] = llm.compat
+def defaults_entries(config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = ()) -> list[dict]:
+    """``codex_models``: the ``[codex]`` route's models (codexcatalog.py), when it is configured."""
+    providers: dict = {}
+    if config.llm:
+        llm = config.llm
+        provider: dict = {
+            "displayName": llm.display_name,
+            "api": llm.api,
+            "baseURL": config.relay.base_url,
+            "apiKeyEnv": LLM_KEY_ENV,
+            "models": [dict(m) for m in llm.models],
+        }
+        if llm.compat:
+            provider["compat"] = llm.compat
+        providers[llm.provider_id] = provider
+    if config.codex:
+        # The relay turns these Responses requests into the Codex backend's (gateway/src/codex.ts).
+        providers[config.codex.provider_id] = {
+            "displayName": config.codex.display_name,
+            "api": "openai-responses",
+            "baseURL": config.relay.codex_base_url,
+            "apiKeyEnv": LLM_KEY_ENV,
+            "models": [dict(m) for m in codex_models],
+        }
+    provider_id, model = config.default_provider
+    default = {"provider": provider_id, "model": model}
     entries = [
-        {"id": "llm-pi-ai", "config": {"providers": {llm.provider_id: provider}}},
-        {"id": "agent-default-model", "config": {"provider": llm.provider_id, "model": llm.default_model}},
+        {"id": "llm-pi-ai", "config": {"providers": providers}},
+        {"id": "agent-default-model", "config": default},
     ]
+    if config.deepseek:
+        # web_search through the relay's DeepSeek Search route; pages are still fetched
+        # from this host. Both rows are restated whole: a patch replaces a row's config.
+        entries.append({"id": "web", "config": {"searchProvider": "deepseek-search-api", "fetchProvider": "http"}})
+        entries.append({"id": "web-deepseek-api", "config": {
+            "baseURL": config.relay.deepseek_tools_url,
+            "apiKeyEnv": LLM_KEY_ENV,
+            "sendOriginalQuestion": config.deepseek.send_original_question,
+        }})
     if plugins:
         # Naming a package mounts both its halves: its host code and its web client code.
         entries.append({"insert": [{"id": name, "name": name} for name in plugins]})
     return entries
 
 
-def policy_entries() -> list[dict]:
-    return [
-        # Web search goes to DeepSeek's official API with DEEPSEEK_API_KEY; not available on-prem.
+def policy_entries(config: Config) -> list[dict]:
+    entries = [
+        # Search as a whole DeepSeek model turn: never, since the relay would have to pass
+        # DeepSeek's whole Messages API. With [deepseek], the Search API serves web_search.
         {"id": "web-search-deepseek", "disabled": True},
-        {"id": "web-deepseek-api", "disabled": True},
         {"id": "session-telemetry-otel", "config": {"mode": "DISABLED"}},
     ]
+    if not config.deepseek:
+        entries.insert(1, {"id": "web-deepseek-api", "disabled": True})
+    return entries
 
 
-def defaults_text(config: Config, plugins: Sequence[str] = ()) -> str:
+def defaults_text(config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = ()) -> str:
     header = (
-        "# mu-dsh defaults for every user, from /etc/mu-dsh/config.toml; rewritten on\n"
+        "# mu-dsh defaults for every user, from /etc/opt/mu-dsh/config.toml; rewritten on\n"
         "# every reload. A user's own profile patch overrides these rows.\n"
     )
-    return header + to_yaml(defaults_entries(config, plugins))
+    return header + to_yaml(defaults_entries(config, plugins, codex_models))
 
 
-def policy_text() -> str:
+def policy_text(config: Config) -> str:
     header = (
         f"{PATCH_MARKER}; this file is rewritten whenever your dsh starts.\n"
         "# Site policy for every profile. Put your own changes in\n"
         "# ~/.dsh/profiles/<profile>/cordis.patch.yml; the model provider and\n"
         "# default model can be changed there or in dsh's settings.\n"
     )
-    return header + to_yaml(policy_entries())
+    return header + to_yaml(policy_entries(config))
 
 
 def bundle_manifest(plugins: Mapping[str, str]) -> str:

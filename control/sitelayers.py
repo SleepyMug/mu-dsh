@@ -1,7 +1,7 @@
 """Write what every user's dsh shares, next to the dsh installs::
 
-    /opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/{package.json,cordis.patch.yml}
-    /opt/mu-dsh/dsh/node_modules/<plugin>/{package.json,lib/...}   for each plugin
+    /var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/{package.json,cordis.patch.yml}
+    /var/opt/mu-dsh/dsh/node_modules/<plugin>/{package.json,lib/...}   for each plugin
 
 dsh finds a profile's bundles by package name from its own install
 directory upwards, so ``versions/<v>/../../node_modules`` serves every
@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -95,12 +96,12 @@ class SiteLayers:
     def package_dir(self, name: str) -> Path:
         return self.root / "node_modules" / name
 
-    def write(self, cfg: Config) -> Layers:
+    def write(self, cfg: Config, codex_models: Sequence[dict] = ()) -> Layers:
         plugins = read_plugins(self.plugins_source)
         names = [plugin.name for plugin in plugins]
         files: dict[Path, bytes] = {
             self.bundle_dir / "package.json": managed.bundle_manifest({p.name: p.version for p in plugins}).encode(),
-            self.bundle_dir / "cordis.patch.yml": managed.defaults_text(cfg, names).encode(),
+            self.bundle_dir / "cordis.patch.yml": managed.defaults_text(cfg, names, codex_models).encode(),
         }
         for plugin in plugins:
             for name, content in plugin.files.items():

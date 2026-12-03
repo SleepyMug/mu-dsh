@@ -3,6 +3,7 @@
 
 import { createServer, type Server } from 'node:http'
 import { Sessions } from './auth.ts'
+import { CodexAuth, type CodexAuthOptions } from './codex.ts'
 import { SocketControl, type Control } from './control.ts'
 import { consoleLogger, type Logger } from './log.ts'
 import { messagePage } from './pages.ts'
@@ -17,6 +18,8 @@ export interface AppOptions {
   control?: Control
   /** Where users' dsh instances listen. */
   dshHost?: string
+  /** Where the shared ChatGPT sign-in is refreshed (tests point it elsewhere). */
+  codex?: CodexAuthOptions
 }
 
 export interface App {
@@ -33,7 +36,7 @@ export function createApp(options: AppOptions): App {
     proxy: new DshProxy(options.dshHost),
     log,
   })
-  const relay = new Relay(options.state, log)
+  const relay = new Relay(options.state, new CodexAuth(options.state, log, options.codex), log)
   return { gateway: gatewayServer(gateway, log), relay: createServer((req, res) => relay.handle(req, res)) }
 }
 

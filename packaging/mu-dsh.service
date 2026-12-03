@@ -8,8 +8,8 @@ Wants=network-online.target mu-dsh-gateway.service
 Type=simple
 Environment=HOME=/root
 # Installs the pinned dsh version when it is missing; a no-op otherwise.
-ExecStartPre=/usr/local/bin/mu-dsh install-dsh
-ExecStart=/usr/local/bin/mu-dsh serve
+ExecStartPre=/opt/mu-dsh/bin/mu-dsh install-dsh
+ExecStart=/opt/mu-dsh/bin/mu-dsh serve
 ExecReload=/bin/kill -HUP $MAINPID
 RuntimeDirectory=mu-dsh
 RuntimeDirectoryMode=0755

@@ -1,5 +1,5 @@
 // The gateway's line to the root control plane: password checks and changes
-// (PAM needs root) and workspace actions for the signed-in user.
+// (the hashes are root's alone) and workspace actions for the signed-in user.
 
 import { createConnection } from 'node:net'
 import type { Logger } from './log.ts'
@@ -9,7 +9,7 @@ export type WorkspaceAction = 'restart' | 'recover' | 'reset'
 
 /** What the gateway asks of the root control plane. */
 export interface Control {
-  /** Check a user's Unix password. */
+  /** Check a user's web sign-in password. */
   verify(user: string, password: string): Promise<boolean>
   /** Resolves to undefined on success, or a message to show the user. */
   change(user: string, current: string, next: string): Promise<string | undefined>

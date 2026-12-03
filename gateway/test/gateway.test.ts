@@ -189,6 +189,7 @@ describe('gateway and relay', () => {
     const upstreamPort = await listen(upstream)
     const state: GatewayState = {
       version: 1,
+      node: process.execPath,
       gateway: { listen_host: '127.0.0.1', listen_port: 0, public_url: 'http://gw.test:8080', session_max_age_days: 1 },
       session_secret: 'test-secret',
       control_socket: join(dir, 'control.sock'),

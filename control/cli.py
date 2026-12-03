@@ -5,12 +5,16 @@ from __future__ import annotations
 import argparse
 import getpass
 import logging
+import os
 import sys
+import time
 
-from control.accounts import AccountError, check_name, check_password
-from control import controlserver
+from control import controlserver, passwords
+from control.accounts import AccountError, check_name
+from control.codexauth import CodexAuthError
 from control.config import ConfigError
-from control.dshinstall import InstallError, find_node
+from control.dshinstall import InstallError, check_node, check_npm
+from control.passwords import PasswordError
 from control.paths import Paths
 from control.provision import ProvisionError
 from control.users import UserError
@@ -25,7 +29,7 @@ def _read_password(args) -> str:
         password = getpass.getpass("Password: ")
         if getpass.getpass("Repeat password: ") != password:
             raise UserError("passwords do not match")
-    check_password(password)
+    passwords.check(password)
     return password
 
 
@@ -33,39 +37,89 @@ def cmd_serve(s: Services, args) -> int:
     return build_daemon(s).run()
 
 
+def cmd_gateway(s: Services, args) -> int:
+    """The gateway unit's ExecStart, as the gateway's user: run it on the node
+    config.toml names, which the daemon publishes in gateway.json."""
+    while not (state := s.state_file.read() or {}).get("node"):
+        time.sleep(0.5)
+    node = state["node"]
+    os.execv(node, [node, str(s.paths.gateway_src / "main.ts")])
+
+
 def cmd_install_dsh(s: Services, args) -> int:
     cfg = s.config_file.load()
-    s.installer.ensure(cfg.dsh, find_node(cfg.dsh.node))
+    s.installer.ensure(cfg.dsh, cfg.runtime)
     return 0
 
 
 def cmd_check_config(s: Services, args) -> int:
     cfg = s.config_file.load()
+    node_version = check_node(cfg.runtime.node)
+    check_npm(cfg.runtime.npm)
     reach = cfg.gateway.public_url or "any of this host's addresses"
-    print(f"{s.config_file.path}: OK (reached at {reach}, {len(cfg.llm.models)} model(s), dsh {cfg.dsh.version})")
+    print(f"{s.config_file.path}: OK (reached at {reach}, dsh {cfg.dsh.version})")
+    if cfg.llm:
+        print(f"  [llm] {cfg.llm.provider_id}: {len(cfg.llm.models)} model(s) at {cfg.llm.base_url}")
+    if cfg.codex:
+        print(f"  [codex] {cfg.codex.provider_id}: the installed dsh's Codex models, or [[codex.models]]")
+    print("  default model: {} / {}".format(*cfg.default_provider))
+    print(f"  node {node_version}: {cfg.runtime.node}; npm: {cfg.runtime.npm}")
+    if cfg.codex and not s.codex.signed_in():
+        print("  [codex] is set but mu-dsh is not signed in to ChatGPT: run `mu-dsh codex login`")
+    return 0
+
+
+def cmd_codex(s: Services, args) -> int:
+    cfg = s.config_file.load()
+    if args.codex_command == "status":
+        print(f"[codex] in {s.config_file.path}: {'set' if cfg.codex else 'not set; users see no Codex models'}")
+    check_node(cfg.runtime.node)
+    status = s.codex.run(args.codex_command, cfg.runtime.node)
+    if args.codex_command == "login" and status == 0 and not cfg.codex:
+        print(f"  add a [codex] table to {s.config_file.path} and reload to offer its models to users")
+    return status
+
+
+def _where(cfg, user) -> None:
+    print(f"  dsh port {user.port}; signs in at {cfg.gateway.public_url}/u/{user.name}/")
+    if not cfg.gateway.public_url:
+        print("  (no public_url set: users open http://<this host>:<gateway port>/)")
+
+
+def cmd_user_create(s: Services, args) -> int:
+    cfg = s.config_file.load()
+    check_name(args.name)
+    user = s.admin.create(args.name, _read_password(args), cfg.dsh.port_base)
+    print(f"created {user.name}: a new Unix account, without a password; the password you set is for the web sign-in")
+    _where(cfg, user)
     return 0
 
 
 def cmd_user_add(s: Services, args) -> int:
     cfg = s.config_file.load()
-    check_name(args.name)
-    password = _read_password(args)
-    user = s.admin.add(args.name, password, cfg.dsh.port_base)
-    print(f"created Unix account {user.name} (dsh port {user.port}): {cfg.gateway.public_url}/u/{user.name}/")
-    if not cfg.gateway.public_url:
-        print("  (no public_url set: users open http://<this host>:<gateway port>/)")
+    s.accounts.check_adoptable(args.name, args.allow_privileged)  # before asking for a password
+    user = s.admin.add(args.name, _read_password(args), cfg.dsh.port_base, args.allow_privileged)
+    print(f"added {user.name}'s existing Unix account; mu-dsh now owns its ~/.dsh")
+    print("  the password you set is for the web sign-in; the account's own login is unchanged")
+    _where(cfg, user)
     return 0
 
 
-def cmd_user_del(s: Services, args) -> int:
+def cmd_user_delete(s: Services, args) -> int:
+    s.admin.delete(args.name)
+    print(f"deleted {args.name}: their dsh is stopped, and the Unix account is gone with its home directory")
+    return 0
+
+
+def cmd_user_remove(s: Services, args) -> int:
     s.admin.remove(args.name)
-    print(f"removed {args.name} and deleted the Unix account with its home directory")
+    print(f"removed {args.name}: their dsh is stopped and ~/.dsh deleted; the Unix account and the rest of its home stay")
     return 0
 
 
 def cmd_user_passwd(s: Services, args) -> int:
     s.admin.set_password(args.name, _read_password(args))
-    print(f"password changed for {args.name} (Unix and web sign-in)")
+    print(f"web sign-in password changed for {args.name}")
     return 0
 
 
@@ -101,23 +155,23 @@ def cmd_user_reset_settings(s: Services, args) -> int:
 
 
 def cmd_user_list(s: Services, args) -> int:
-    users = s.users.load()
+    users = {n: u for n, u in s.users.load().items() if args.kind is None or u.owned == (args.kind == "created")}
     if args.names:
         for name in sorted(users):
             print(name)
         return 0
     live = (s.state_file.read() or {}).get("users", {})
-    rows = [("NAME", "PORT", "ENABLED", "STATUS")]
+    rows = [("NAME", "ACCOUNT", "PORT", "ENABLED", "STATUS")]
     for name, u in sorted(users.items()):
         info = live.get(name, {})
         status = "up" if info.get("up") else ("disabled" if not u.enabled else info.get("error") or "down")
         status = status.splitlines()[0] if status else status
         if info.get("mode") == "recovery":
             status += " (recovery mode)"
-        rows.append((name, str(u.port), "yes" if u.enabled else "no", status))
-    widths = [max(len(r[i]) for r in rows) for i in range(3)]
+        rows.append((name, "created" if u.owned else "added", str(u.port), "yes" if u.enabled else "no", status))
+    widths = [max(len(r[i]) for r in rows) for i in range(4)]
     for r in rows:
-        print("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[3])
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[4])
     return 0
 
 
@@ -127,20 +181,33 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("serve", help="run the service (systemd ExecStart)").set_defaults(func=cmd_serve)
+    sub.add_parser("gateway", help="run the gateway (its systemd ExecStart, as the gateway's user)").set_defaults(
+        func=cmd_gateway
+    )
     sub.add_parser("install-dsh", help="install the pinned dsh version if missing").set_defaults(func=cmd_install_dsh)
     sub.add_parser("check-config", help="validate config.toml").set_defaults(func=cmd_check_config)
 
     user = sub.add_parser("user", help="manage users").add_subparsers(dest="user_command", required=True)
-    add = user.add_parser("add", help="create a Unix account and manage it")
+    create = user.add_parser("create", help="create a user: a new Unix account (without a password) and a web password")
+    create.add_argument("name")
+    create.add_argument("--password-stdin", action="store_true", help="read the web password from one line of stdin")
+    create.set_defaults(func=cmd_user_create)
+
+    add = user.add_parser("add", help="serve an existing Unix account (one without ~/.dsh); sets a web password")
     add.add_argument("name")
-    add.add_argument("--password-stdin", action="store_true", help="read the password from one line of stdin")
+    add.add_argument("--password-stdin", action="store_true", help="read the web password from one line of stdin")
+    add.add_argument("--allow-privileged", action="store_true", help="add it even if it is in a root-equivalent group")
     add.set_defaults(func=cmd_user_add)
 
-    rm = user.add_parser("del", help="stop the user's dsh and delete their Unix account and home directory")
-    rm.add_argument("name")
-    rm.set_defaults(func=cmd_user_del)
+    delete = user.add_parser("delete", help="stop serving a created user and delete their Unix account and home")
+    delete.add_argument("name")
+    delete.set_defaults(func=cmd_user_delete)
 
-    pw = user.add_parser("passwd", help="set a user's Unix (and so web sign-in) password")
+    remove = user.add_parser("remove", help="stop serving an added user and delete their ~/.dsh; the account stays")
+    remove.add_argument("name")
+    remove.set_defaults(func=cmd_user_remove)
+
+    pw = user.add_parser("passwd", help="set a user's web sign-in password")
     pw.add_argument("name")
     pw.add_argument("--password-stdin", action="store_true")
     pw.set_defaults(func=cmd_user_passwd)
@@ -165,7 +232,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     ls = user.add_parser("list", help="list managed users")
     ls.add_argument("--names", action="store_true", help="print only user names, one per line")
-    ls.set_defaults(func=cmd_user_list)
+    kinds = ls.add_mutually_exclusive_group()
+    kinds.add_argument("--created", dest="kind", action="store_const", const="created", help="only users mu-dsh created")
+    kinds.add_argument("--added", dest="kind", action="store_const", const="added", help="only existing accounts it added")
+    ls.set_defaults(func=cmd_user_list, kind=None)
+
+    codex = sub.add_parser("codex", help="the ChatGPT sign-in every user's Codex models share").add_subparsers(
+        dest="codex_command", required=True
+    )
+    for verb, help_text in (
+        ("login", "sign in with a device code (replaces the current sign-in)"),
+        ("status", "show whose sign-in it is and until when its token is good"),
+        ("logout", "forget the sign-in"),
+    ):
+        codex.add_parser(verb, help=f"{help_text}; runs as the gateway's user").set_defaults(func=cmd_codex)
     return p
 
 
@@ -178,7 +258,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         return args.func(build_services(Paths.from_env()), args)
-    except (UserError, AccountError, ConfigError, InstallError, ProvisionError, ConnectionError, TimeoutError) as e:
+    except (
+        UserError, AccountError, PasswordError, ConfigError, InstallError, ProvisionError, CodexAuthError,
+        ConnectionError, TimeoutError,
+    ) as e:
         print(f"mu-dsh: {e}", file=sys.stderr)
         return 1
     except PermissionError as e:

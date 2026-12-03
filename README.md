@@ -1,13 +1,15 @@
 # mu-dsh
 
 Multi-user [DeepSeek Harness](https://www.npmjs.com/package/@deepseek-ai/dsh) (dsh) for one Linux host.
-A root service installs a pinned dsh, creates and owns one Unix account per user,
-runs one `dsh web` per user (as that user, in their own `~/.dsh`), and puts a
-login gateway in front of them. The web password is the account's Unix password.
+A root service installs a pinned dsh, creates a Unix account per user (or
+serves an existing one), runs one `dsh web` per user (as that user, in a
+`~/.dsh` mu-dsh owns), and puts a login gateway in front of them. Users sign
+in with a password of mu-dsh's own; accounts it creates have none.
 Every user's dsh is pre-configured to reach one shared OpenAI-compatible
-inference service through a relay that holds the real API key.
+inference service through a relay that holds the real API key, and optionally
+OpenAI's Codex models through one ChatGPT sign-in the relay holds for everyone.
 
-Intended for a trusted on-premises network: the gateway accepts Unix passwords
+Intended for a trusted on-premises network: the gateway accepts passwords
 over plain HTTP, and other shell users on the host are not treated as adversaries.
 
 ```
@@ -16,26 +18,36 @@ over plain HTTP, and other shell users on the host are not treated as adversarie
                  └─ /u/<user>/* ──► 127.0.0.1:<port>  dsh web (runs as <user>)
                                          │
  relay 127.0.0.1:8401 ◄──────────────────┘  per-user key
-   └──► upstream LLM (real key)
+   ├─ /v1/*                ──► upstream LLM (real key)
+   ├─ /codex/v1/responses  ──► Codex backend (shared ChatGPT sign-in; optional)
+   └─ /deepseek/v1/tools/{search,fetch} ──► DeepSeek Search API (site key; optional)
 ```
 
 ## Usage
 
+mu-dsh keeps to `/opt/mu-dsh` (the code `install.sh` copies),
+`/etc/opt/mu-dsh` (the configuration) and `/var/opt/mu-dsh` (everything
+written afterwards). Its command, `mu-dsh`, is a link in `/usr/local/sbin`.
+Where sudo's `secure_path` leaves that out (RHEL and Fedora), use
+`sudo /opt/mu-dsh/bin/mu-dsh`.
+
 **Setup**
-1. Prerequisites: systemd, Python 3.11+, Node.js 23.6+ with npm.
+1. Prerequisites: systemd, `python3` 3.11+ on `PATH`, Node.js 23.6+ with npm (anywhere).
 2. `git clone --recurse-submodules git@github.com:SleepyMug/mu-dsh.git && cd mu-dsh && sudo ./install.sh`
-3. `sudoedit /etc/mu-dsh/config.toml` — the `[llm]` section; optionally `public_url`
-   (left out, users open `http://<any of this host's IPv4 addresses or names>:8080/`).
+3. `sudoedit /etc/opt/mu-dsh/config.toml`: `[runtime]` (`node` and `npm` by absolute path), an
+   inference service (`[llm]`, `[codex]` with a `default_model`, or both); optionally `public_url` (left out, users open `http://<any of this host's IPv4 addresses or names>:8080/`).
 4. `sudo systemctl enable --now mu-dsh` (first start downloads dsh from npm).
 
-**Users** (each is a Unix account mu-dsh creates and owns)
-- Add (creates the account): `sudo mu-dsh user add alice`
-- Set password (admin, no rules applied): `sudo mu-dsh user passwd alice`
+**Users** (each has a Unix account, which mu-dsh creates or which already exists, and a web password)
+- Create (a new account, without a password): `sudo mu-dsh user create alice`
+- Add (an existing account without `~/.dsh`): `sudo mu-dsh user add carol`
+- Set their web password (admin, no rules applied): `sudo mu-dsh user passwd alice`
 - Disable / enable (stops dsh and web sign-in): `sudo mu-dsh user disable|enable alice`
 - New relay key: `sudo mu-dsh user rotate-key alice`
 - Restart their dsh: `sudo mu-dsh user restart alice` (`--recovery`: without their own settings)
 - Set their dsh settings aside: `sudo mu-dsh user reset-settings alice`
-- Remove (deletes account and home): `sudo mu-dsh user del alice`
+- Delete a created user (deletes account and home): `sudo mu-dsh user delete alice`
+- Remove an added user (deletes `~/.dsh`; the account stays): `sudo mu-dsh user remove carol`
 - List: `sudo mu-dsh user list`
 
 **dsh update**
@@ -43,28 +55,38 @@ over plain HTTP, and other shell users on the host are not treated as adversarie
 2. `sudo systemctl restart mu-dsh`
 
 **Model configuration**
-1. Edit `[llm]` (`base_url`, `api_key`, `default_model`) and `[[llm.models]]` in `config.toml`.
+1. Edit `[llm]` (`base_url`, `api_key`, `default_model`) and `[[llm.models]]`, and/or `[codex]`, in `config.toml`.
+   At least one of the two is required; with `[codex]` alone, `codex.default_model` is everyone's default.
 2. `sudo systemctl reload mu-dsh`
+
+**Shared ChatGPT (Codex) models** (optional; see "Shared ChatGPT sign-in")
+1. Add a `[codex]` table to `config.toml` (an empty one will do) and `sudo systemctl reload mu-dsh`.
+2. `sudo mu-dsh codex login`: open the page it names, sign in to the ChatGPT account, enter the code.
+- Check: `sudo mu-dsh codex status`; forget it: `sudo mu-dsh codex logout`.
 
 **Proxy and other environment variables for users' dsh**
 1. Set them under `[dsh.env]` in `config.toml` (e.g. `HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`).
 2. `sudo systemctl reload mu-dsh`
 - npm (dsh install): `sudo systemctl edit mu-dsh`, add `[Service]` / `Environment=HTTPS_PROXY=http://proxy:3128`.
 
+**Node.js update**
+1. Point `[runtime] node` and `npm` at the new install.
+2. `sudo systemctl restart mu-dsh` (the gateway follows on its own).
+
 **mu-dsh update**
 - `git pull && git submodule update --init --recursive && sudo ./install.sh && sudo systemctl restart mu-dsh`
 
 **Uninstall**
 - Keep users and data: `sudo ./install.sh --uninstall`
-- Remove everything, including user accounts: `sudo ./install.sh --uninstall --purge`
+- Remove everything, including created accounts (added ones lose only `~/.dsh`): `sudo ./install.sh --uninstall --purge`
 
 **Logs**
 - `journalctl -u mu-dsh -u mu-dsh-gateway`
 
 **What users do**
-1. Open the public URL; sign in with their Unix user name and password.
+1. Open the public URL; sign in with their user name and web password.
 2. They land in their own dsh. `/` has "Change password", the workspace actions below, and "Sign out".
-3. A web password change follows the same rules as `passwd` and changes the Unix password; `passwd` in a shell works too.
+3. A password they set must have at least 8 characters and must not be their user name. It is only for signing in here.
 4. Workspace actions on `/` (and on the "Starting" page when dsh will not start):
    - **Restart workspace** — e.g. after editing `~/.dsh/.env`.
    - **Start in recovery mode** — dsh without their own settings, plugins and `~/.env`, to fix them; **Leave recovery mode** returns.
@@ -77,14 +99,14 @@ over plain HTTP, and other shell users on the host are not treated as adversarie
 
 | Part | Language | Runs as | Role |
 |---|---|---|---|
-| `control/` → `mu-dsh` | Python 3.11+, stdlib only | root | CLI, Unix accounts, provisioning, dsh install, supervising one dsh per user, PAM password checks |
+| `control/` → `mu-dsh` | Python 3.11+, stdlib only | root | CLI, Unix accounts, provisioning, dsh install, supervising one dsh per user, password checks |
 | `gateway/` | TypeScript on Node ≥ 23.6, no runtime dependencies | `mu-dsh` | login, per-user reverse proxy (HTTP + WebSocket), LLM relay |
 | `plugins/` | dsh plugins, one git submodule each (built output committed in each) | in each user's dsh and browser | `mu-dsh-files`: a Files tab with folder links and downloads in dsh's web UI |
 
 They share two things in `/run/mu-dsh`: `gateway.json` (users and process state,
 format in `control/state.py`), written by the Python side and watched by the
 gateway; and `control.sock` (`control/controlserver.py`), where the gateway asks
-the root daemon to check or change a password through PAM and to carry out a
+the root daemon to check or change a web password and to carry out a
 signed-in user's workspace actions. The `mu-dsh user restart` and
 `reset-settings` commands use the same socket.
 
@@ -94,31 +116,50 @@ reading it shows how the system fits together.
 
 * `control/wiring.py` — `UserStore` + `Accounts` → `UserAdmin` (user lifecycle);
   `Provisioner` → `Launcher` → `Supervisor`; `DshInstaller` → `SpecBuilder`;
-  `UserStore` + `PamAuthenticator` + `WorkspaceRequests` → `ControlServer`; all of
-  them plus `SiteLayers`, `ConfigFile`, `StateFile`, `SessionSecret`, and `PidFile`
-  → `Daemon`, which carries out queued workspace requests on its main loop.
+  `UserStore` + `WorkspaceRequests` → `ControlServer`; all of
+  them plus `SiteLayers`, `CodexCatalog`, `ConfigFile`, `StateFile`, `SessionSecret`,
+  and `PidFile` → `Daemon`, which carries out queued workspace requests on its main loop.
   `cli.py` only parses arguments and calls these services.
 * `gateway/src/app.ts` — a `StateSource` (`StateFile` in production,
   `MemoryState` in tests), `Sessions`, a `Control` (`SocketControl`), `DshProxy`,
-  and a `Logger` → `Gateway`; `StateSource` + `Logger` → `Relay`. `main.ts` only
-  loads the state file and listens.
+  and a `Logger` → `Gateway`; `StateSource` + `CodexAuth` + `Logger` → `Relay`.
+  `main.ts` only loads the state file and listens.
 
-### Users are Unix accounts
+### Users and passwords
 
-`mu-dsh user add` creates the Unix account (home directory, `/bin/bash`) and
-sets its password; it refuses names that already exist, so mu-dsh only ever
-manages accounts it created. `mu-dsh user del` stops the user's processes and
-deletes the account with its home directory. The web password is the Unix
-password, checked through the PAM service `mu-dsh` (`/etc/pam.d/mu-dsh`), so a
-password changed with `passwd` applies to the web at once and locked or expired
-accounts cannot sign in. Only managed, enabled users can sign in to the web.
+Each user has a Unix account, which keeps their dsh and its tools apart from
+everyone else's. It comes one of two ways, and leaves the same way:
+
+| | Account | Comes with | Leaves with |
+|---|---|---|---|
+| Created | new: home directory, `/bin/bash`, no password (`useradd` leaves it locked) | `mu-dsh user create`, which refuses names that already exist | `mu-dsh user delete`: stops all its processes, deletes the account and home |
+| Added | already there; nothing about it changes | `mu-dsh user add` | `mu-dsh user remove`: stops its dsh, deletes `~/.dsh`; the account, the rest of the home, and its other processes stay |
+
+`delete` refuses an added user and `remove` a created one, so an existing
+account is never deleted by mistake; `--uninstall --purge` follows the same
+rule. `user add` refuses:
+
+* system accounts (outside `UID_MIN`..`UID_MAX` of `/etc/login.defs`), which
+  includes root and mu-dsh's own service account;
+* accounts that already have `~/.dsh`: mu-dsh owns that directory for as long
+  as it serves the account, and deletes it on `remove`;
+* members of root-equivalent groups (`sudo`, `wheel`, `admin`, `docker`,
+  `lxd`, `incus-admin`, `libvirt`, `disk`, `root`), unless given
+  `--allow-privileged`: their dsh, an agent with a shell, would be that
+  powerful from the web.
+
+mu-dsh never logs anyone in to these accounts: an administrator may give a
+user SSH keys or a shell password (an added account keeps whatever it had),
+which mu-dsh ignores. Signing in to the web takes a password of
+mu-dsh's own, kept as a salted scrypt hash in `/var/opt/mu-dsh/state/users.json`,
+which only root reads (`control/passwords.py`). The root daemon checks it when
+the gateway asks, and every refusal waits 2 seconds. Only managed, enabled
+users can sign in.
 
 Signed-in users get a small portal at `/` (open the workspace, change password,
 sign out). The password page at `/account/password` checks the current
-password and sets the new one through PAM the way `passwd` does (a helper whose
-real uid is the user), so it changes the Unix password and follows the site's
-usual rules; mu-dsh adds none of its own. (`mu-dsh user add`/`passwd` are admin
-actions and set passwords directly.)
+password; a new one must have at least 8 characters and must not be the user
+name. (`mu-dsh user create`/`add`/`passwd` are admin actions and set any password.)
 
 ### How each user's dsh is configured
 
@@ -128,15 +169,15 @@ can override and a thin layer of policy they cannot. dsh composes, lowest first:
 | Layer | Written by | Contents |
 |---|---|---|
 | dsh's own bundles (`dsh-base`, `dsh-web-app`, …) | dsh | shipped defaults |
-| `mu-dsh-defaults` bundle (`/opt/mu-dsh/dsh/node_modules/`) | mu-dsh, shared, root-owned | the relay as the model provider, the default model, mu-dsh's plugins |
+| `mu-dsh-defaults` bundle (`/var/opt/mu-dsh/dsh/node_modules/`) | mu-dsh, shared, root-owned | the relay as the model provider (and as the Codex provider, with `[codex]`), the default model, mu-dsh's plugins |
 | `~/.dsh/profiles/<profile>/cordis.patch.yml` | the user, dsh's settings UI | anything, including other models or providers |
-| `~/.dsh/cordis.patch.yml` (home-level) | mu-dsh, rewritten each start | policy: web search off, telemetry off |
+| `~/.dsh/cordis.patch.yml` (home-level) | mu-dsh, rewritten each start | policy: telemetry off; DeepSeek's model-turn web search off, and its Search API too unless `[deepseek]` is set |
 
 mu-dsh lists its bundle in every profile built on `dsh-base` (creating `web`
 and `headless` up front), right after dsh's own bundles, so the shell `dsh`
-(`/usr/local/bin/dsh`) gets the same setup. dsh's settings refuse edits that
-the home-level patch would override. A user file already at that path is kept
-once as `cordis.patch.yml.pre-mu-dsh`.
+(`/var/opt/mu-dsh/dsh/bin/dsh`, which runs the current version on the
+configured node) gets the same setup. dsh's settings refuse edits that
+the home-level patch would override.
 
 `~/.dsh/.env` starts with a marked block holding `MUDSH_LLM_KEY` (the user's
 relay key) and the `[dsh.env]` variables dsh accepts there; lines the user
@@ -221,12 +262,77 @@ go through dsh's filesystem service, so they reach exactly what the user's
 dsh may read, as the user. If it fails to load, dsh's own preview, links and
 Files tab work as without it.
 
+### Shared ChatGPT sign-in (Codex models)
+
+With a `[codex]` table, every user's dsh also lists OpenAI's Codex models,
+served through one ChatGPT account (a Plus, Pro or Business subscription) that
+the relay holds; users need no OpenAI account of their own.
+
+* **What users' dsh sees.** Another provider, `mu-dsh-codex` ("ChatGPT
+  (Codex)"), of the ordinary `openai-responses` kind, at the relay's
+  `/codex/v1`, with their usual relay key. Its models are the Codex chat models
+  of the installed dsh's own catalog (pi-ai's, the one dsh's `openai-codex`
+  route uses), read when mu-dsh starts or reloads (`control/codexcatalog.py`),
+  or the ones `[[codex.models]]` lists. Each model is listed with the thinking
+  levels it takes and what each sends, so the Effort menu offers that model's
+  levels and the backend gets the effort dsh's own Codex route would send
+  (`minimal` goes out as `low`, `off` as `none` or not at all). `[codex]
+  default_model` makes one of them everyone's default.
+* **What the relay does** (`gateway/src/codex.ts`). It sends each request to
+  the Codex backend as the shared account: its access token and account id,
+  Codex's beta header and originator, `store: false` and encrypted reasoning
+  (so later turns can replay it), and turns Codex's own stream events into
+  ones a Responses client understands. It refreshes the sign-in shortly before
+  it expires (once, however many requests are waiting) and writes the new one
+  back: OpenAI replaces the refresh token on every refresh, so the relay is
+  the only one that may refresh it. A request the backend refuses as
+  unauthorized is retried once with a fresh sign-in.
+* **Signing in.** `mu-dsh codex login` runs a device-code sign-in: it prints
+  a page and a code, you sign in to ChatGPT in any browser and enter the code,
+  and the credential is saved to `/var/opt/mu-dsh/gateway/codex.json`. The
+  relay uses it from the next request. Without a sign-in, or once it has been
+  revoked, Codex requests fail with a message telling users to ask an
+  administrator to run `mu-dsh codex login`.
+* **Who touches the credential.** Only the gateway's user, `mu-dsh`. The
+  `mu-dsh codex` commands need root only to switch to it: they run the
+  gateway's own tool (`gateway/src/codexcli.ts`) as `mu-dsh`, which signs in,
+  shows the status, and saves or removes the file. Root never opens anything
+  in the gateway's state directory, so a compromised gateway cannot turn an
+  admin command into a root write elsewhere, and nothing that talks to OpenAI
+  runs as root. `/etc/opt/mu-dsh/config.toml` and `/var/opt/mu-dsh/state` stay root's: the daemon
+  acts on them as root (they name the Node binary it runs, what npm installs,
+  and which accounts it starts processes as), so the gateway's user must not
+  be able to change them.
+
+`[codex]` can be the only inference service: leave `[llm]` out and set
+`[codex] default_model`. Users then have nothing to fall back on while the
+sign-in is missing, revoked, or over its usage limit, and the relay refuses
+`/v1`.
+
+Users share the account's usage limits, and OpenAI sees one account. Whether
+that use of the subscription is allowed is between you and OpenAI.
+
+### Web search through DeepSeek
+
+With a `[deepseek]` table, dsh's `web_search` tool works for every user through
+DeepSeek's Search API. The defaults bundle points dsh's `web-deepseek-api`
+provider at the relay's `/deepseek/v1/tools` with the user's relay key, and
+selects it for search; the relay swaps in the site's key. It passes only
+`POST /deepseek/v1/tools/search` and `/fetch`, so users cannot spend the key on
+DeepSeek's chat models. Pages are still fetched from this host (dsh's own HTTP
+fetch), so `web_fetch` reaches internal URLs as before. dsh's other DeepSeek
+search, which runs a whole DeepSeek model turn per search, stays off.
+
+Queries go to DeepSeek; with `send_original_question = true`, so does the
+first 128 characters of the prompt that led to each search (off by default).
+One key pays for everyone's searches; the relay logs who searched.
+
 ### How sign-in works
 
 0. dsh only accepts requests whose `Host` is one it trusts. With `public_url`
    set, that is its host name; without it, each dsh trusts the machine's own
    global IPv4 addresses, hostname, and FQDN (found at start or reload).
-1. `POST /login` asks the daemon to check the Unix password (PAM) and sets the
+1. `POST /login` asks the daemon to check the web password and sets the
    gateway's `mu_dsh_session` cookie.
 2. `/u/<user>/*` is proxied only for that user. The original `Host` header is
    kept (dsh checks it against `--trusted-host`), and the gateway's cookie is
@@ -239,35 +345,45 @@ Files tab work as without it.
 
 ## Install
 
-Prerequisites: systemd, `python3` ≥ 3.11, Node.js ≥ 23.6 with `npm` on `PATH`
-(Debian 13's packaged Node is too old; use the nodejs.org tarball or NodeSource),
-and network access to the npm registry (or a mirror) on first start.
+Prerequisites: systemd, `python3` ≥ 3.11 on `PATH`, and Node.js ≥ 23.6 with
+its npm anywhere on the machine (Debian 13's packaged Node is too old; the
+nodejs.org tarball unpacked in, say, `/opt/node` will do), named by absolute
+path in the configuration. mu-dsh never looks for node or npm on `PATH`: it
+runs the gateway, every user's dsh, and npm (as a script of that node) with
+the configured ones. It needs network access to the npm registry (or a
+mirror) on first start.
 
 ```sh
 git clone --recurse-submodules <repo> mu-dsh && cd mu-dsh
-sudo ./install.sh                       # code → /opt/mu-dsh, units, /usr/local/bin/mu-dsh
-sudoedit /etc/mu-dsh/config.toml        # public URL, inference service, models
-sudo systemctl enable --now mu-dsh      # first start installs dsh from npm
-sudo mu-dsh user add alice              # creates the Unix account; prompts for its password
+sudo ./install.sh                     # code → /opt/mu-dsh, /etc/opt/mu-dsh, /var/opt/mu-dsh, the units, the command
+sudoedit /etc/opt/mu-dsh/config.toml  # [runtime] node and npm, public URL, inference service, models
+sudo systemctl enable --now mu-dsh    # first start installs dsh from npm
+sudo mu-dsh user create alice         # a new user; prompts for their web password
 ```
 
 Users then open `public_url` (e.g. `http://gw.example.internal:8080/`) and sign in.
 
 Upgrade mu-dsh: `git pull && git submodule update --init --recursive && sudo ./install.sh && sudo systemctl restart mu-dsh`.
 Upgrade dsh: change `dsh.version` in the config, then `sudo systemctl restart mu-dsh`.
-Remove: `sudo ./install.sh --uninstall` keeps users and state; `--uninstall --purge`
-also deletes every managed user's account and home directory.
+Remove: `sudo ./install.sh --uninstall` removes `/opt/mu-dsh`, the command and the
+units and keeps users, `/etc/opt/mu-dsh` and `/var/opt/mu-dsh`; `--uninstall --purge`
+also deletes `/etc/opt/mu-dsh`, `/var/opt/mu-dsh`, the accounts mu-dsh created, with their homes, and the
+`~/.dsh` of accounts it added.
 
 | Path | Contents |
 |---|---|
+| `/opt/mu-dsh/bin/mu-dsh` | the command (a launcher for `python3` from `PATH`); `/usr/local/sbin/mu-dsh` links to it |
 | `/opt/mu-dsh/{control,gateway,plugins}` | code; `plugins/<dir>` holds each plugin's `package.json` and `lib/` |
-| `/opt/mu-dsh/dsh/versions/<v>`, `current` | pinned dsh installs (current + previous kept) |
-| `/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults` | generated defaults bundle (provider, default model) |
-| `/opt/mu-dsh/dsh/node_modules/<plugin>` | each plugin, by package name, copied from `/opt/mu-dsh/plugins` |
-| `/etc/mu-dsh/config.toml` | configuration (0600; holds the upstream key) |
-| `/var/lib/mu-dsh/users.json`, `session-secret` | managed users, ports, relay keys |
-| `/run/mu-dsh/gateway.json`, `control.sock` | control plane ↔ gateway (root:mu-dsh) |
-| `/etc/pam.d/mu-dsh` | PAM service for web sign-ins (kept if edited) |
+| `/etc/opt/mu-dsh/config.toml` | configuration (0600; holds the upstream key) |
+| `/var/opt/mu-dsh/state/` | 0700: `users.json` (managed users, ports, relay keys, web password hashes), `session-secret` |
+| `/var/opt/mu-dsh/dsh/versions/<v>`, `current` | pinned dsh installs (current + previous kept) |
+| `/var/opt/mu-dsh/dsh/bin/dsh` | runs the current dsh on the configured node, for shells |
+| `/var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults` | generated defaults bundle (provider, default model) |
+| `/var/opt/mu-dsh/dsh/node_modules/<plugin>` | each plugin, by package name, copied from `/opt/mu-dsh/plugins` |
+| `/var/opt/mu-dsh/cache/npm/` | npm's cache for dsh installs |
+| `/var/opt/mu-dsh/gateway/codex.json` | the shared ChatGPT sign-in (0600, owned by `mu-dsh`; the relay refreshes it) |
+| `/run/mu-dsh/gateway.json`, `control.sock` | control plane ↔ gateway (root:mu-dsh); systemd removes it on stop |
+| `/etc/systemd/system/mu-dsh{,-gateway}.service` | the units |
 
 ## Configuration
 
@@ -278,17 +394,23 @@ only the dsh instances whose configuration changed.
 ## Commands
 
 ```
-mu-dsh user add NAME [--password-stdin]     # creates the Unix account
-mu-dsh user del NAME                        # deletes the account and its home
-mu-dsh user passwd NAME [--password-stdin]  # same as passwd; no reload needed
+mu-dsh user create NAME [--password-stdin]  # a new Unix account (no password) and a web password
+mu-dsh user add NAME [--password-stdin] [--allow-privileged]  # serve an existing account without ~/.dsh
+mu-dsh user delete NAME                     # a created user: deletes the account and its home
+mu-dsh user remove NAME                     # an added user: deletes ~/.dsh; the account stays
+mu-dsh user passwd NAME [--password-stdin]  # sets the web password; no reload needed
 mu-dsh user enable|disable NAME
 mu-dsh user rotate-key NAME             # new relay key; restarts that user's dsh
 mu-dsh user restart NAME [--recovery]   # restart now; --recovery skips the user's own settings
 mu-dsh user reset-settings NAME         # back up and clear their dsh settings, then restart
-mu-dsh user list [--names]
+mu-dsh user list [--names] [--created | --added]
+mu-dsh codex login                      # sign in to the ChatGPT account [codex] shares (runs as mu-dsh)
+mu-dsh codex status                     # whose sign-in it is, and until when its token is good
+mu-dsh codex logout
 mu-dsh check-config
 mu-dsh install-dsh                      # systemd runs this before every start
 mu-dsh serve                            # the service itself
+mu-dsh gateway                          # the gateway (its unit runs this as mu-dsh, on the configured node)
 ```
 
 User changes signal the running service to reload; nothing else needs restarting.
@@ -307,7 +429,7 @@ python3 tests/vm/vm.py test                     # full system tests in a QEMU VM
 The system tests need `qemu-system-x86_64`, `qemu-img`, `ssh`, and ideally
 `/dev/kvm`. The first run downloads the Debian 13 cloud image and Node.js
 (checksums verified) and builds `tests/vm/.cache/base.qcow2`: packages, Node,
-a pre-existing account `carol` (which mu-dsh must refuse), and a warm npm cache. That takes a couple of
+a pre-existing account `carol` (which `user create` must refuse and `user add` serves), and a warm npm cache. That takes a couple of
 minutes and is redone automatically when `guest-prep.sh`, the Node version, or
 the pinned dsh version changes. Every run then boots the base image with QEMU
 `-snapshot`, so each run starts from the same clean state and nothing is written
@@ -316,8 +438,8 @@ upstream in the VM (`tests/vm/fake_llm.py`), and checks provisioning, sign-in,
 isolation, WebSockets, the relay, a real `dsh headless` model call, the
 plugin's routes and browser code through the gateway, crash
 recovery, user settings overriding defaults but not policy, a broken user
-configuration shown on the Starting page, Unix password changes and locked accounts, reloads, a reboot, account
-deletion, and uninstall.
+configuration shown on the Starting page, web password changes (apart from Unix passwords), adding and removing an
+existing account, reloads, a reboot, account deletion, and uninstall.
 
 ```sh
 python3 tests/vm/vm.py test -k relay --keep     # run up to test_10_relay; keep the VM afterwards
@@ -333,17 +455,28 @@ dsh's packages at the version in `packaging/config.example.toml`.
 
 ## Known limitations
 
-* Sign-in sends Unix passwords over plain HTTP; put a TLS-terminating proxy in
+* Sign-in sends passwords over plain HTTP; put a TLS-terminating proxy in
   front for anything beyond a trusted LAN. Repeated failures are slowed only by
-  PAM's failure delay (add `pam_faillock` to `/etc/pam.d/mu-dsh` for lockouts).
-* Disabling a user stops their dsh and web sign-in but not their Unix login.
+  the 2-second wait on each refusal; there is no lockout.
+* Disabling a user stops their dsh and web sign-in, not other ways into their
+  Unix account (SSH keys; an added account's own password).
+* An added account's own `dsh` installation, if it has one, uses the same
+  `~/.dsh` as mu-dsh's pinned version, and does not find mu-dsh's defaults
+  bundle (dsh skips it with a warning).
 * Changing a password does not end existing gateway sessions; disabling or
   removing a user does.
-* dsh's `web_search` tool may still be listed in agent presets; its backends
-  are disabled, so calls to it fail.
+* Without `[deepseek]`, dsh's `web_search` tool may still be listed in agent
+  presets; it has no backend, so calls to it fail.
 * dsh patches replace a row's whole config. Once a user edits the model
   provider (e.g. in the Models page), their profile holds a full copy of it and
   later `[[llm.models]]` changes no longer reach them until they reset it.
+* The relay and `mu-dsh codex login` reach `chatgpt.com` and `auth.openai.com`
+  directly; neither uses `[dsh.env]`'s proxy, so the host needs outbound HTTPS
+  to both.
+* Codex models are served as a plain Responses route, so features only dsh's
+  own `openai-codex` route has are missing: changing effort mid-conversation
+  without losing the prompt cache, and Codex's grammar and tool-search tools.
+  Effort itself is exact.
 * A profile the user creates later gets the defaults bundle the next time
   their dsh is started by mu-dsh.
 * All enabled users' dsh instances start at boot (one Node process each).

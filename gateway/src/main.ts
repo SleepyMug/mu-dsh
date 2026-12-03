@@ -6,8 +6,9 @@ import { createApp } from './app.ts'
 import { consoleLogger, type Logger } from './log.ts'
 import { StateFile, type GatewayState } from './state.ts'
 
-function listenKey(state: GatewayState): string {
-  return JSON.stringify([state.gateway.listen_host, state.gateway.listen_port, state.relay.listen_host, state.relay.listen_port])
+/** What only takes effect when the gateway starts: where it listens, and the node it runs on. */
+function startKey(state: GatewayState): string {
+  return JSON.stringify([state.node, state.gateway.listen_host, state.gateway.listen_port, state.relay.listen_host, state.relay.listen_port])
 }
 
 function listen(server: Server, host: string, port: number, what: string, log: Logger): Promise<void> {
@@ -29,11 +30,11 @@ async function main(): Promise<void> {
   await listen(app.relay, initial.relay.listen_host, initial.relay.listen_port, 'LLM relay', log)
   await listen(app.gateway, initial.gateway.listen_host, initial.gateway.listen_port, 'gateway', log)
 
-  const key = listenKey(initial)
+  const key = startKey(initial)
   state.watch((next) => {
-    if (listenKey(next) !== key) {
-      // Listen addresses only apply at startup; systemd (Restart=always) brings us back.
-      log.info('gateway: listen address changed; restarting')
+    if (startKey(next) !== key) {
+      // These only apply at startup; systemd (Restart=always) brings us back, on the new node.
+      log.info('gateway: listen address or node changed; restarting')
       process.exit(0)
     }
   })

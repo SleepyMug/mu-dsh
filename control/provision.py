@@ -1,4 +1,6 @@
-"""Prepare a user's ~/.dsh before their dsh starts, as that user."""
+"""Prepare a user's ~/.dsh before their dsh starts, and delete it when mu-dsh
+stops serving an account it keeps (`user remove`), as that user. ~/.dsh is
+mu-dsh's: it exists exactly while the user is managed."""
 
 from __future__ import annotations
 
@@ -41,21 +43,20 @@ class Provisioner:
         profile settings aside; ``p.recovery`` rebuilds the recovery profile."""
         if p.recovery:
             recovery_dir = Path(p.account.dsh_home, "profiles", managed.RECOVERY_PROFILE)
-            self._run(p, ["rm", "-rf", "--", str(recovery_dir)], None, "clearing the recovery profile")
+            self._run(p.account, p.env, ["rm", "-rf", "--", str(recovery_dir)], None, "clearing the recovery profile")
             argv = [*p.dsh, "--profile", managed.RECOVERY_PROFILE, "--from-default-profile", managed.PROFILE, "--dump-default-config"]
-            self._run(p, argv, None, "creating the recovery profile")
+            self._run(p.account, p.env, argv, None, "creating the recovery profile")
         for profile in managed.PROFILES:
             if not Path(p.account.dsh_home, "profiles", profile, "package.json").exists():
                 # Let dsh create the profile from its own template; this only composes, it starts nothing.
                 argv = [*p.dsh, "--profile", profile, "--dump-default-config"]
-                self._run(p, argv, None, f"creating the dsh profile {profile}")
+                self._run(p.account, p.env, argv, None, f"creating the dsh profile {profile}")
         request = {
             "dsh_home": p.account.dsh_home,
             "env_block": p.env_block,
             "env_begin": managed.ENV_BEGIN,
             "env_end": managed.ENV_END,
             "home_patch": p.home_patch,
-            "patch_marker": managed.PATCH_MARKER,
             "bundle": managed.DEFAULTS_BUNDLE,
             "base_bundle": managed.BASE_BUNDLE,
             "reset_profile": managed.PROFILE if reset else None,
@@ -65,20 +66,26 @@ class Provisioner:
                 "prefixes": list(dshenv.BOOTSTRAP_PREFIXES),
             } if p.recovery else None,
         }
-        self._run(p, [self.python, "-I", str(self.helper)], json.dumps(request), "provisioning")
+        self._run(p.account, p.env, [self.python, "-I", str(self.helper)], json.dumps(request), "provisioning")
 
-    def _run(self, p: Provision, argv: list[str], stdin: str | None, what: str) -> None:
+    def delete_dsh_home(self, account: Account) -> None:
+        env = tuple(account.base_env("/usr/bin:/bin").items())
+        self._run(account, env, ["rm", "-rf", "--", account.dsh_home], None, f"deleting {account.dsh_home}")
+
+    def _run(
+        self, account: Account, env: tuple[tuple[str, str], ...], argv: list[str], stdin: str | None, what: str
+    ) -> None:
         proc = subprocess.run(
             argv,
             input=stdin,
             capture_output=True,
             text=True,
-            cwd=p.account.home,
-            env=dict(p.env),
+            cwd=account.home,
+            env=dict(env),
             timeout=120,
-            **p.account.popen_kwargs(),
+            **account.popen_kwargs(),
         )
         if proc.returncode != 0:
             output = (proc.stderr or proc.stdout).strip().splitlines()[-5:]
-            raise ProvisionError(f"{what} for {p.account.name} failed: {' / '.join(output) or proc.returncode}")
+            raise ProvisionError(f"{what} for {account.name} failed: {' / '.join(output) or proc.returncode}")
 

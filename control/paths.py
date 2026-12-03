@@ -1,5 +1,11 @@
-"""Filesystem locations. Every path can be overridden through the environment,
-which the unit tests and local development runs use."""
+"""Filesystem locations, and the gateway's account. Every one can be
+overridden through the environment, which the unit tests and local
+development runs use.
+
+mu-dsh keeps to two directories: /opt/mu-dsh holds exactly what install.sh
+copies, and /var/opt/mu-dsh everything written afterwards (the config, the
+state, the dsh installs, caches, the gateway's sign-in). /run/mu-dsh, which
+systemd creates and removes, holds the daemon's socket and gateway.json."""
 
 from __future__ import annotations
 
@@ -11,11 +17,14 @@ from pathlib import Path
 @dataclass(frozen=True)
 class Paths:
     config: Path  # admin-edited config.toml
-    state_dir: Path  # users.json, session secret
+    state_dir: Path  # users.json, session secret; root-only
     run_dir: Path  # gateway.json, pid file
     dsh_root: Path  # pinned dsh installs: versions/<v>, current -> versions/<v>
     npm_cache: Path
     plugins_source: Path  # the built dsh plugins install.sh copies from plugins/, one directory each
+    gateway_state_dir: Path  # the gateway's own state, writable by it: the shared ChatGPT sign-in
+    gateway_src: Path  # the gateway's code, for `mu-dsh codex login`
+    service_user: str  # the account the gateway runs as (install.sh's SVC_USER)
 
     @property
     def users_file(self) -> Path:
@@ -28,6 +37,10 @@ class Paths:
     @property
     def session_secret(self) -> Path:
         return self.state_dir / "session-secret"
+
+    @property
+    def codex_credentials(self) -> Path:
+        return self.gateway_state_dir / "codex.json"
 
     @property
     def gateway_state(self) -> Path:
@@ -45,10 +58,13 @@ class Paths:
     def from_env(cls) -> "Paths":
         env = os.environ
         return cls(
-            config=Path(env.get("MU_DSH_CONFIG", "/etc/mu-dsh/config.toml")),
-            state_dir=Path(env.get("MU_DSH_STATE_DIR", "/var/lib/mu-dsh")),
+            config=Path(env.get("MU_DSH_CONFIG", "/etc/opt/mu-dsh/config.toml")),
+            state_dir=Path(env.get("MU_DSH_STATE_DIR", "/var/opt/mu-dsh/state")),
             run_dir=Path(env.get("MU_DSH_RUN_DIR", "/run/mu-dsh")),
-            dsh_root=Path(env.get("MU_DSH_DSH_ROOT", "/opt/mu-dsh/dsh")),
-            npm_cache=Path(env.get("MU_DSH_NPM_CACHE", "/var/cache/mu-dsh/npm")),
+            dsh_root=Path(env.get("MU_DSH_DSH_ROOT", "/var/opt/mu-dsh/dsh")),
+            npm_cache=Path(env.get("MU_DSH_NPM_CACHE", "/var/opt/mu-dsh/cache/npm")),
             plugins_source=Path(env.get("MU_DSH_PLUGINS_DIR", "/opt/mu-dsh/plugins")),
+            gateway_state_dir=Path(env.get("MU_DSH_GATEWAY_STATE_DIR", "/var/opt/mu-dsh/gateway")),
+            gateway_src=Path(env.get("MU_DSH_GATEWAY_SRC", "/opt/mu-dsh/gateway/src")),
+            service_user=env.get("MU_DSH_SERVICE_USER", "mu-dsh"),
         )

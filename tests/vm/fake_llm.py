@@ -2,8 +2,11 @@
 """Fake OpenAI-compatible upstream for tests.
 
 Serves GET /v1/models and POST /v1/chat/completions (streaming and not),
-answering every chat request with a fixed reply. Each request is recorded
-(path, Authorization header, model) and can be read back from GET /requests.
+answering every chat request with a fixed reply; and stands in for the Codex
+backend at POST /backend-api/codex/responses, answering with a Codex-style
+Responses stream. Each request is recorded (path, Authorization header,
+model, and for Codex the account header and the request's Codex-relevant
+fields) and can be read back from GET /requests.
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:  # quieter default logging
         print(f"fake-llm: {self.command} {self.path} -> {fmt % args}", flush=True)
 
-    def _record(self, body: dict | None) -> None:
+    def _record(self, body: dict | None, **extra) -> None:
         with RECORDS_LOCK:
             RECORDS.append(
                 {
@@ -35,6 +38,7 @@ class Handler(BaseHTTPRequestHandler):
                     "authorization": self.headers.get("authorization"),
                     "model": (body or {}).get("model"),
                     "stream": bool((body or {}).get("stream")),
+                    **extra,
                 }
             )
 
@@ -72,6 +76,13 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
         except json.JSONDecodeError:
             self._json(400, {"error": {"message": "invalid json"}})
+            return
+        if self.path == "/backend-api/codex/responses":
+            self._codex(body)
+            return
+        if self.path in ("/ds/v1/tools/search", "/ds/v1/tools/fetch"):  # stands in for DeepSeek's Search/Fetch APIs
+            self._record(body, query=body.get("query"))
+            self._json(200, {"results": [{"title": "Fake", "url": "https://fake.test/", "snippet": "s", "date": None}]})
             return
         if self.path != "/v1/chat/completions":
             self._record(body)
@@ -120,6 +131,34 @@ class Handler(BaseHTTPRequestHandler):
         chunk({}, finish="stop", with_usage=True)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
+
+
+    def _codex(self, body: dict) -> None:
+        self._record(
+            body,
+            account=self.headers.get("chatgpt-account-id"),
+            beta=self.headers.get("openai-beta"),
+            reasoning=body.get("reasoning"),
+            store=body.get("store"),
+            include=body.get("include"),
+        )
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+
+        def send(event: dict) -> None:
+            self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+            self.wfile.flush()
+
+        item = {"type": "message", "id": "msg_fake", "role": "assistant", "status": "in_progress", "content": []}
+        text = {"type": "output_text", "text": self.reply, "annotations": []}
+        send({"type": "response.created", "response": {"id": "resp_fake", "status": "in_progress"}})
+        send({"type": "response.output_item.added", "output_index": 0, "item": item})
+        send({"type": "response.output_text.delta", "output_index": 0, "item_id": "msg_fake", "content_index": 0, "delta": self.reply})
+        send({"type": "response.output_item.done", "output_index": 0, "item": {**item, "status": "completed", "content": [text]}})
+        # Codex may end with response.done, which the relay turns into response.completed.
+        usage = {"input_tokens": 10, "output_tokens": 6, "total_tokens": 16, "input_tokens_details": {"cached_tokens": 0}}
+        send({"type": "response.done", "response": {"id": "resp_fake", "status": "completed", "usage": usage}})
 
 
 def main() -> None:
