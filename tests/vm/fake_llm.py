@@ -6,7 +6,13 @@ answering every chat request with a fixed reply; and stands in for the Codex
 backend at POST /backend-api/codex/responses, answering with a Codex-style
 Responses stream. Each request is recorded (path, Authorization header,
 model, and for Codex the account header and the request's Codex-relevant
-fields) and can be read back from GET /requests.
+fields; for chat completions the messages and the tools' names) and can be
+read back from GET /requests.
+
+POST /script {"turns": [...]} queues what the model does next: each turn is
+{"tool": NAME, "arguments": {...}} (one tool call) or {"text": "..."}. Chat
+requests that offer tools take the next turn; others (dsh's session titles)
+and requests after the queue runs out get the fixed reply.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RECORDS: list[dict] = []
 RECORDS_LOCK = threading.Lock()
+SCRIPT: list[dict] = []  # turns POST /script queued, taken in order
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -84,11 +91,25 @@ class Handler(BaseHTTPRequestHandler):
             self._record(body, query=body.get("query"))
             self._json(200, {"results": [{"title": "Fake", "url": "https://fake.test/", "snippet": "s", "date": None}]})
             return
+        if self.path == "/script":
+            with RECORDS_LOCK:
+                SCRIPT[:] = body.get("turns", [])
+            self._json(200, {"ok": True})
+            return
         if self.path != "/v1/chat/completions":
             self._record(body)
             self._json(404, {"error": {"message": "not found"}})
             return
-        self._record(body)
+        tools = [t.get("function", {}).get("name") for t in body.get("tools") or []]
+        self._record(body, messages=body.get("messages"), tools=tools)
+        turn = None
+        with RECORDS_LOCK:
+            if tools and SCRIPT:
+                turn = SCRIPT.pop(0)
+        if turn is not None and "tool" in turn:
+            self._tool_call(body, turn)
+            return
+        reply = turn["text"] if turn is not None else self.reply
         model = body.get("model") or self.models[0]
         created = int(time.time())
         cid = f"chatcmpl-fake-{created}"
@@ -101,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
                     "object": "chat.completion",
                     "created": created,
                     "model": model,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": self.reply}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
                     "usage": usage,
                 },
             )
@@ -126,12 +147,37 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         chunk({"role": "assistant", "content": ""})
-        for word in self.reply.split(" "):
-            chunk({"content": word if word == self.reply.split(" ")[0] else " " + word})
+        for word in reply.split(" "):
+            chunk({"content": word if word == reply.split(" ")[0] else " " + word})
         chunk({}, finish="stop", with_usage=True)
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
+
+    def _tool_call(self, body: dict, turn: dict) -> None:
+        """One assistant turn calling one tool, streamed or not as asked."""
+        model = body.get("model") or self.models[0]
+        created = int(time.time())
+        call = {"id": f"call-{created}-{len(RECORDS)}", "type": "function",
+                "function": {"name": turn["tool"], "arguments": json.dumps(turn.get("arguments", {}))}}
+        usage = {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}
+        if not body.get("stream"):
+            message = {"role": "assistant", "content": None, "tool_calls": [call]}
+            self._json(200, {"id": f"chatcmpl-fake-{created}", "object": "chat.completion", "created": created, "model": model,
+                             "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}], "usage": usage})
+            return
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.end_headers()
+        for delta, finish in (({"role": "assistant", "tool_calls": [{"index": 0, **call}]}, None), ({}, "tool_calls")):
+            payload = {"id": f"chatcmpl-fake-{created}", "object": "chat.completion.chunk", "created": created, "model": model,
+                       "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            if finish:
+                payload["usage"] = usage
+            self.wfile.write(b"data: " + json.dumps(payload).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
 
     def _codex(self, body: dict) -> None:
         self._record(

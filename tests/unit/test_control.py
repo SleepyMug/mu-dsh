@@ -30,6 +30,8 @@ from control.controlserver import ControlServer  # noqa: E402
 from control.changes import Changes  # noqa: E402
 from control.provision import Provision, Provisioner  # noqa: E402
 from control.sitelayers import Layers, SiteLayerError, SiteLayers  # noqa: E402
+from control import skills as skills_mod  # noqa: E402
+from control.skills import SiteSkills, SkillError  # noqa: E402
 from control.state import SessionSecret, StateFile  # noqa: E402
 from control.users import User, UserError, UserStore, allocate_port  # noqa: E402
 from control.workspace import WorkspaceRequests  # noqa: E402
@@ -327,6 +329,85 @@ class CodexCatalogTest(unittest.TestCase):
                 catalog.read(Path(d), "node")
 
 
+class SkillsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.skills = SiteSkills(self.tmp / "var" / "skills")
+        self.src = self.tmp / "kb"
+        (self.src / "docs").mkdir(parents=True)
+        (self.src / "docs" / "README.md").write_text("how we deploy\n")
+        (self.src / "scripts").mkdir()
+        (self.src / "scripts" / "hello.sh").write_text("#!/bin/sh\necho hi\n")
+        os.chmod(self.src / "scripts" / "hello.sh", 0o700)
+        (self.src / ".git").mkdir()
+        (self.src / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_add_writes_skill_md_and_seals_the_copy(self):
+        skill = self.skills.add("company-kb", self.src, "Company runbooks. Use for deployments.")
+        target = self.skills.root / "company-kb"
+        self.assertEqual((skill.name, skill.description, skill.files), ("company-kb", "Company runbooks. Use for deployments.", 3))
+        text = (target / "SKILL.md").read_text()
+        self.assertTrue(text.startswith('---\nname: company-kb\ndescription: "Company runbooks. Use for deployments."\n---\n'))
+        self.assertIn("- `docs/`\n- `scripts/`", text)
+        self.assertEqual(skills_mod.frontmatter(text), {"name": "company-kb", "description": "Company runbooks. Use for deployments."})
+        self.assertFalse((target / ".git").exists(), ".git is left out")
+        modes = {p.relative_to(target).as_posix(): p.stat().st_mode & 0o777 for p in [target, *target.rglob("*")]}
+        self.assertEqual(modes, {".": 0o755, "SKILL.md": 0o644, "docs": 0o755, "docs/README.md": 0o644,
+                                 "scripts": 0o755, "scripts/hello.sh": 0o755})
+        self.assertEqual(os.stat(self.skills.staging).st_mode & 0o777, 0o700)
+        self.assertEqual(list(self.skills.staging.iterdir()), [])
+        self.assertEqual([k.name for k in self.skills.list()], ["company-kb"])
+
+    def test_add_again_replaces(self):
+        self.skills.add("company-kb", self.src, "first")
+        (self.src / "docs" / "README.md").unlink()
+        (self.src / "new.txt").write_text("x")
+        self.skills.add("company-kb", self.src, "second")
+        target = self.skills.root / "company-kb"
+        self.assertEqual(sorted(p.name for p in target.rglob("*")), ["SKILL.md", "docs", "hello.sh", "new.txt", "scripts"])
+        self.assertEqual(self.skills.list()[0].description, "second")
+
+    def test_own_skill_md_is_checked_and_kept(self):
+        (self.src / "SKILL.md").write_text("---\nname: company-kb\ndescription: >\n  Runbooks and\n  scripts.\n---\nRead docs/README.md first.\n")
+        skill = self.skills.add("company-kb", self.src)
+        self.assertEqual(skill.description, "Runbooks and scripts.")
+        self.assertEqual((self.skills.root / "company-kb" / "SKILL.md").read_text(), (self.src / "SKILL.md").read_text())
+        with self.assertRaisesRegex(SkillError, "edit its description instead"):
+            self.skills.add("company-kb", self.src, "other")
+        with self.assertRaisesRegex(SkillError, "names the skill 'company-kb'; it must be 'other-kb'"):
+            self.skills.add("other-kb", self.src)
+        (self.src / "SKILL.md").write_text("---\nname: company-kb\n---\n")
+        with self.assertRaisesRegex(SkillError, "has no description"):
+            self.skills.add("company-kb", self.src)
+
+    def test_refusals(self):
+        with self.assertRaisesRegex(SkillError, "give --description"):
+            self.skills.add("company-kb", self.src)
+        for bad in ["Company", "company_kb", "-kb", "a--b", "x" * 65]:
+            with self.subTest(bad=bad), self.assertRaisesRegex(SkillError, "invalid skill name"):
+                self.skills.add(bad, self.src, "d")
+        os.symlink("/etc/passwd", self.src / "docs" / "passwd")
+        with self.assertRaisesRegex(SkillError, "passwd is a symbolic link"):
+            self.skills.add("company-kb", self.src, "d")
+        self.assertFalse((self.skills.root / "company-kb").exists())
+        with self.assertRaisesRegex(SkillError, "is not a directory"):
+            self.skills.add("company-kb", self.tmp / "missing", "d")
+
+    def test_remove_and_list_invalid(self):
+        self.skills.add("company-kb", self.src, "d")
+        (self.skills.root / "stray").mkdir()
+        listed = {k.name: k for k in self.skills.list()}
+        self.assertFalse(listed["stray"].valid)
+        self.assertIn("no SKILL.md", listed["stray"].description)
+        self.skills.remove("company-kb")
+        self.assertEqual([k.name for k in self.skills.list()], ["stray"])
+        with self.assertRaisesRegex(SkillError, "no site skill company-kb"):
+            self.skills.remove("company-kb")
+
+
 class ManagedTest(unittest.TestCase):
     def test_layers_are_valid_yaml_for_node(self):
         """dsh parses patches with js-yaml; the emitted YAML must round-trip through a real parser."""
@@ -335,6 +416,11 @@ class ManagedTest(unittest.TestCase):
         self.assertEqual(parsed, managed.defaults_entries(parse(), plugins))
         self.assertEqual(parsed[2], {"insert": [{"id": "mu-dsh-files", "name": "mu-dsh-files"}, {"id": "@site/extra", "name": "@site/extra"}]})
         self.assertEqual(len(managed.defaults_entries(parse())), 2, "no plugins, no insert row")
+        with_skills = parse_yaml(managed.defaults_text(parse(), [], (), "/var/opt/mu-dsh/skills"))
+        self.assertEqual(with_skills[-1], {"insert": [{
+            "id": "mu-dsh-skills", "name": "@deepseek-ai/dsh-skill-filesystem",
+            "config": {"providerName": "mu-dsh-skills", "includeDefaultRoots": False, "bundledSkillDir": "/var/opt/mu-dsh/skills"},
+        }]})
         provider = parsed[0]["config"]["providers"]["mu-dsh"]
         self.assertEqual(provider["baseURL"], "http://127.0.0.1:8401/v1")
         self.assertEqual(provider["apiKeyEnv"], "MUDSH_LLM_KEY")

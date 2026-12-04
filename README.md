@@ -231,6 +231,42 @@ The plugins use dsh's internal web client APIs, so a dsh upgrade can break
 them. mu-dsh-files is built so that this costs only its own features: if any
 part of it fails, dsh starts without it and the browser console says why.
 
+### Site skills
+
+A directory of knowledge (documents, scripts, data) can be offered to every
+user's agents as a skill, without committing it anywhere:
+
+```sh
+sudo mu-dsh skill add company-kb /path/to/knowledge \
+     --description "Company deployment runbooks and helper scripts. Use for deployment questions."
+sudo mu-dsh skill list
+sudo mu-dsh skill remove company-kb
+```
+
+* `skill add` copies the directory to `/var/opt/mu-dsh/skills/company-kb/`,
+  root-owned and readable by everyone (scripts stay executable; `.git` is left
+  out; symbolic links are refused). Running it again replaces the skill.
+* A skill is dsh's usual format: a `SKILL.md` (frontmatter `name` and
+  `description`, then instructions) and the files it refers to. A directory
+  without one gets a `SKILL.md` from `--description`, saying what the skill is
+  for and listing what is in it; a directory with its own is checked and kept
+  (its `name` must be the one it is added as). The description is what the
+  model sees when deciding whether to load the skill: say what it is and when
+  to use it.
+* The defaults bundle mounts a second instance of dsh's own filesystem skill
+  provider on `/var/opt/mu-dsh/skills` (row `mu-dsh-skills`). dsh lists the
+  site skills next to each user's own; a user's or project's skill of the
+  same name wins. When the model loads one, dsh gives it the skill's
+  directory, so it reads the files and runs the scripts there, as the user.
+* Changes take effect in new sessions without a restart (dsh watches the
+  directory).
+
+Everything in a site skill is readable by every account on the host, not
+only mu-dsh's users: keep secrets out of it. Agents cannot change it; a script
+that writes output must write it elsewhere (the working directory, `/tmp`).
+A user can turn the site skills off for themselves with `- id: mu-dsh-skills`
+/ `disabled: true` in their profile patch.
+
 ### Files tab and downloads
 
 [mu-dsh-files](https://github.com/SleepyMug/mu-dsh-files) (`plugins/mu-dsh-files`)
@@ -458,6 +494,7 @@ also deletes `/etc/opt/mu-dsh`, `/var/opt/mu-dsh`, the accounts mu-dsh created, 
 | `/var/opt/mu-dsh/dsh/node_modules/<plugin>` | each plugin, by package name, copied from `/opt/mu-dsh/plugins` |
 | `/var/opt/mu-dsh/cache/npm/` | npm's cache for dsh installs |
 | `/var/opt/mu-dsh/gateway/codex.json` | the shared ChatGPT sign-in (0600, owned by `mu-dsh`; the relay refreshes it) |
+| `/var/opt/mu-dsh/skills/<name>/` | site skills (`mu-dsh skill add`), readable by everyone; `skills.staging/` is where they are built |
 | `/run/mu-dsh/gateway.json`, `control.sock` | control plane ↔ gateway (root:mu-dsh); systemd removes it on stop |
 | `/etc/systemd/system/mu-dsh{,-gateway}.service` | the units |
 
@@ -480,6 +517,9 @@ mu-dsh user rotate-key NAME             # new relay key; restarts that user's ds
 mu-dsh user restart NAME [--recovery]   # restart now; --recovery skips the user's own settings
 mu-dsh user reset-settings NAME         # back up and clear their dsh settings, then restart
 mu-dsh user list [--names] [--created | --added]
+mu-dsh skill add NAME DIR [--description TEXT]  # copy DIR in as a site skill (again: replace it)
+mu-dsh skill list
+mu-dsh skill remove NAME
 mu-dsh codex login                      # sign in to the ChatGPT account [codex] shares (runs as mu-dsh)
 mu-dsh codex status                     # whose sign-in it is, and until when its token is good
 mu-dsh codex logout

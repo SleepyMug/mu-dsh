@@ -22,6 +22,7 @@ from control.paths import Paths
 from control.pidfile import PidFile
 from control.provision import Provisioner
 from control.sitelayers import SiteLayers
+from control.skills import SiteSkills
 from control.state import SessionSecret, StateFile
 from control.supervisor import Launcher, SpecBuilder, Supervisor
 from control.users import UserStore
@@ -43,6 +44,7 @@ class Services:
     session_secret: SessionSecret
     pid_file: PidFile
     codex: CodexSignIn
+    skills: SiteSkills
 
 
 def build_services(paths: Paths) -> Services:
@@ -63,6 +65,7 @@ def build_services(paths: Paths) -> Services:
         session_secret=SessionSecret(paths.session_secret),
         pid_file=pid_file,
         codex=CodexSignIn(paths.gateway_src / "codexcli.ts", paths.codex_credentials, paths.service_user),
+        skills=SiteSkills(paths.skills_dir),
     )
 
 
@@ -74,7 +77,7 @@ def build_daemon(services: Services) -> Daemon:
         users=services.users,
         accounts=services.accounts,
         installer=services.installer,
-        site_layers=SiteLayers(services.paths.dsh_root, services.paths.plugins_source),
+        site_layers=SiteLayers(services.paths.dsh_root, services.paths.plugins_source, services.paths.skills_dir),
         codex_catalog=CodexCatalog(),
         codex_credentials=str(services.paths.codex_credentials),
         specs=SpecBuilder(services.installer, HostNames()),

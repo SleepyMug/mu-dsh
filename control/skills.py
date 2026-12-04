@@ -1,0 +1,232 @@
+"""Site skills: knowledge, documents and scripts every user's dsh can use.
+
+Each skill is one directory under /var/opt/mu-dsh/skills, as dsh expects a
+skill to be: a ``SKILL.md`` (YAML frontmatter with ``name`` and
+``description``, then instructions) and any files it refers to, such as
+``docs/`` and ``scripts/``. The defaults bundle mounts a second instance of
+dsh's own filesystem skill provider on that directory (managed.py), so dsh
+lists these skills next to each user's own, which win on a name clash, and
+tells the model the skill's directory when it loads one.
+
+``mu-dsh skill add NAME SOURCE`` copies a directory there: root-owned and
+readable by every local account, scripts kept executable, ``.git`` left
+out; it writes a ``SKILL.md`` from ``--description`` when the directory has
+none. dsh watches the directory, so changes need no restart.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+# dsh's rule for skill names (dsh-skill's isSkillName).
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+MAX_NAME = 64
+MAX_DESCRIPTION = 1024
+SKILL_FILE = "SKILL.md"
+SKIPPED = {".git"}  # never copied
+LISTED_ENTRIES = 40  # at most this many of the directory's entries named in a generated SKILL.md
+
+
+class SkillError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Skill:
+    name: str
+    description: str  # from SKILL.md, or what is wrong with it
+    files: int
+    size: int  # bytes
+    valid: bool = True
+
+
+def check_name(name: str) -> None:
+    if not NAME.fullmatch(name) or len(name) > MAX_NAME:
+        raise SkillError(
+            f"invalid skill name {name!r}: lowercase letters and digits in words joined by single hyphens"
+            f" (like company-kb), at most {MAX_NAME} characters"
+        )
+
+
+def frontmatter(text: str) -> dict[str, str] | None:
+    """The frontmatter's top-level ``key: value`` lines, unquoted; None without frontmatter.
+    Enough to check name and description; dsh parses the YAML in full."""
+    lines = text.splitlines()
+    if not lines or lines[0].rstrip() != "---":
+        return None
+    fields: dict[str, str] = {}
+    block: str | None = None  # the key a `>` or `|` block scalar is being collected for
+    for line in lines[1:]:
+        if line.rstrip() == "---":
+            return fields
+        if block is not None and (line.startswith((" ", "\t")) or not line.strip()):
+            fields[block] = f"{fields[block]} {line.strip()}".strip()
+            continue
+        block = None
+        m = re.match(r"([A-Za-z_][A-Za-z0-9_-]*):\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        key, value = m.groups()
+        if value in (">", "|", ">-", "|-", ">+", "|+"):
+            block, value = key, ""
+        elif len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            try:
+                value = json.loads(value) if value[0] == '"' else value[1:-1].replace("''", "'")
+            except ValueError:
+                value = value[1:-1]
+        fields[key] = value
+    return None
+
+
+def skill_text(name: str, description: str, entries: list[str]) -> str:
+    """A SKILL.md for a directory of knowledge: what it is for, and what is in it."""
+    shown = entries[:LISTED_ENTRIES]
+    listing = "\n".join(f"- `{e}`" for e in shown)
+    if len(entries) > len(shown):
+        listing += f"\n- ... and {len(entries) - len(shown)} more"
+    start = next((f"\nStart with `{e}`.\n" for e in entries if e.lower() in ("readme.md", "readme", "index.md")), "")
+    return (
+        "---\n"
+        f"name: {name}\n"
+        f"description: {json.dumps(description, ensure_ascii=False)}\n"
+        "---\n"
+        f"# {name}\n\n"
+        f"{description}\n\n"
+        "Everything this skill refers to is in its base directory. Read the files there as\n"
+        "needed; scripts can be run from where they are. The directory is read-only: write\n"
+        "any output elsewhere.\n\n"
+        f"{listing}\n{start}"
+    )
+
+
+class SiteSkills:
+    def __init__(self, root: Path):
+        self.root = root
+        # Built here, then renamed into place: on the same filesystem, outside what dsh watches.
+        self.staging = root.with_name(root.name + ".staging")
+
+    def path(self, name: str) -> Path:
+        check_name(name)
+        return self.root / name
+
+    def list(self) -> list[Skill]:
+        if not self.root.is_dir():
+            return []
+        return [self._describe(d) for d in sorted(self.root.iterdir()) if d.is_dir() and not d.is_symlink()]
+
+    def add(self, name: str, source: Path, description: str | None = None) -> Skill:
+        target = self.path(name)
+        source = source.resolve()
+        if not source.is_dir():
+            raise SkillError(f"{source} is not a directory")
+        if source == target or target in source.parents:
+            raise SkillError(f"{source} is already under {self.root}; edit it there")
+        own = source / SKILL_FILE
+        if own.is_file():
+            if description is not None:
+                raise SkillError(f"{own} already says what the skill is for; edit its description instead of --description")
+            self._check_skill_file(name, own.read_text(encoding="utf-8", errors="replace"), own)
+        elif description is None:
+            raise SkillError(f"{source} has no {SKILL_FILE}; give --description to say what it is for and when to use it")
+        else:
+            description = description.strip()
+            if not description or len(description) > MAX_DESCRIPTION:
+                raise SkillError(f"--description must be 1 to {MAX_DESCRIPTION} characters")
+        self._check_tree(source)
+
+        self.staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.staging, 0o700)
+        new = self.staging / f"new-{name}"
+        old = self.staging / f"old-{name}"
+        for leftover in (new, old):
+            shutil.rmtree(leftover, ignore_errors=True)
+        try:
+            shutil.copytree(source, new, symlinks=True, ignore=shutil.ignore_patterns(*SKIPPED))
+            if description is not None:
+                (new / SKILL_FILE).write_text(skill_text(name, description, self._entries(new)), encoding="utf-8")
+            self._seal(new)
+            self.root.mkdir(mode=0o755, parents=True, exist_ok=True)
+            if target.exists():
+                os.rename(target, old)
+            os.rename(new, target)
+        finally:
+            shutil.rmtree(new, ignore_errors=True)
+            shutil.rmtree(old, ignore_errors=True)
+        return self._describe(target)
+
+    def remove(self, name: str) -> None:
+        target = self.path(name)
+        if not target.is_dir() or target.is_symlink():
+            raise SkillError(f"there is no site skill {name}")
+        self.staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        gone = self.staging / f"gone-{name}"
+        shutil.rmtree(gone, ignore_errors=True)
+        os.rename(target, gone)  # out of dsh's sight at once, then deleted
+        shutil.rmtree(gone)
+
+    # -- internals -----------------------------------------------------------
+
+    @staticmethod
+    def _check_skill_file(name: str, text: str, where: Path) -> str:
+        fields = frontmatter(text)
+        if fields is None:
+            raise SkillError(f"{where} has no frontmatter: it must start with a '---' line, then name: and description:")
+        if fields.get("name") != name:
+            raise SkillError(f"{where} names the skill {fields.get('name')!r}; it must be {name!r}, the name it is added as")
+        if not fields.get("description"):
+            raise SkillError(f"{where} has no description: dsh shows the model only skills that say what they are for")
+        return fields["description"]
+
+    @staticmethod
+    def _check_tree(source: Path) -> None:
+        """Only directories and regular files: a symlink would point users' agents at
+        whatever it names, and devices or sockets are no knowledge."""
+        problems = []
+        for top, dirs, files in os.walk(source):
+            dirs[:] = [d for d in dirs if d not in SKIPPED]
+            for entry in [*dirs, *files]:
+                path = Path(top, entry)
+                mode = path.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    problems.append(f"{path} is a symbolic link")
+                elif not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    problems.append(f"{path} is not a regular file")
+        if problems:
+            more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
+            raise SkillError("cannot copy " + "; ".join(problems[:5]) + more + "; replace links with what they point to")
+
+    @staticmethod
+    def _entries(directory: Path) -> list[str]:
+        return [e.name + ("/" if e.is_dir() else "") for e in sorted(directory.iterdir()) if e.name != SKILL_FILE]
+
+    @staticmethod
+    def _seal(directory: Path) -> None:
+        """Root-owned, readable by everyone, writable by no one else; executables stay executable."""
+        as_root = os.geteuid() == 0
+        for top, dirs, files in os.walk(directory):
+            for path in [Path(top), *(Path(top, f) for f in files)]:
+                if as_root:
+                    os.chown(path, 0, 0)
+                mode = path.stat().st_mode
+                os.chmod(path, 0o755 if path.is_dir() or mode & 0o111 else 0o644)
+
+    def _describe(self, directory: Path) -> Skill:
+        files = size = 0
+        for top, _dirs, names in os.walk(directory):
+            for n in names:
+                files += 1
+                size += Path(top, n).lstat().st_size
+        skill_file = directory / SKILL_FILE
+        try:
+            description = self._check_skill_file(directory.name, skill_file.read_text(encoding="utf-8", errors="replace"), skill_file)
+            return Skill(directory.name, description, files, size)
+        except FileNotFoundError:
+            return Skill(directory.name, f"invalid: no {SKILL_FILE}", files, size, valid=False)
+        except SkillError as e:
+            return Skill(directory.name, f"invalid: {e}", files, size, valid=False)

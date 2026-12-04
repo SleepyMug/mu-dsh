@@ -2,10 +2,11 @@
 overridden through the environment, which the unit tests and local
 development runs use.
 
-mu-dsh keeps to two directories: /opt/mu-dsh holds exactly what install.sh
-copies, and /var/opt/mu-dsh everything written afterwards (the config, the
-state, the dsh installs, caches, the gateway's sign-in). /run/mu-dsh, which
-systemd creates and removes, holds the daemon's socket and gateway.json."""
+/opt/mu-dsh holds exactly what install.sh copies, /etc/opt/mu-dsh the
+configuration, and /var/opt/mu-dsh everything written afterwards (the state,
+the dsh installs, caches, the gateway's sign-in, the site skills).
+/run/mu-dsh, which systemd creates and removes, holds the daemon's socket and
+gateway.json."""
 
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ class Paths:
     plugins_source: Path  # the built dsh plugins install.sh copies from plugins/, one directory each
     gateway_state_dir: Path  # the gateway's own state, writable by it: the shared ChatGPT sign-in
     gateway_src: Path  # the gateway's code, for `mu-dsh codex login`
+    skills_dir: Path  # site skills every user's dsh lists (skills.py)
     service_user: str  # the account the gateway runs as (install.sh's SVC_USER)
 
     @property
@@ -66,5 +68,6 @@ class Paths:
             plugins_source=Path(env.get("MU_DSH_PLUGINS_DIR", "/opt/mu-dsh/plugins")),
             gateway_state_dir=Path(env.get("MU_DSH_GATEWAY_STATE_DIR", "/var/opt/mu-dsh/gateway")),
             gateway_src=Path(env.get("MU_DSH_GATEWAY_SRC", "/opt/mu-dsh/gateway/src")),
+            skills_dir=Path(env.get("MU_DSH_SKILLS_DIR", "/var/opt/mu-dsh/skills")),
             service_user=env.get("MU_DSH_SERVICE_USER", "mu-dsh"),
         )

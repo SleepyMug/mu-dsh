@@ -649,6 +649,76 @@ class SystemTest(unittest.TestCase):
             check=False,
         ).stdout
 
+    def test_11c_site_skills(self):
+        """A directory of docs and scripts, added as a site skill: every user's dsh lists it,
+        and an agent loads it, reads its files and runs its script, as that user."""
+        self.sh("mkdir -p /root/kb/docs /root/kb/scripts /root/kb/.git && echo 'ref: x' > /root/kb/.git/HEAD"
+                " && echo 'KB_DOC_MARKER: deploys go blue/green.' > /root/kb/docs/README.md"
+                " && printf '#!/bin/sh\\necho KB_SCRIPT_MARKER ran as $(id -un)\\n' > /root/kb/scripts/hello.sh"
+                " && chmod 700 /root/kb/scripts/hello.sh")
+        description = "Company deployment runbooks and helper scripts. Use for deployment questions."
+        out = self.sh(f"mu-dsh skill add company-kb /root/kb --description {shlex.quote(description)}").stdout
+        self.assertIn("added site skill company-kb: 3 files", out)
+        kb = "/var/opt/mu-dsh/skills/company-kb"
+        self.assertEqual(self.sh(f"cd {kb} && stat -c '%n %U %a' . SKILL.md docs/README.md scripts/hello.sh").stdout.splitlines(),
+                         [". root 755", "SKILL.md root 644", "docs/README.md root 644", "scripts/hello.sh root 755"])
+        self.sh(f"test ! -e {kb}/.git")
+        self.assertRegex(self.sh("mu-dsh skill list").stdout, r"company-kb\s+3\s+\S+ B\s+Company deployment runbooks")
+        self.assertRegex(self.sh("runuser -l alice -c '/var/opt/mu-dsh/dsh/bin/dsh --profile web --dump-config'").stdout,
+                         r"- id: mu-dsh-skills\n\s+name: '@deepseek-ai/dsh-skill-filesystem'")
+
+        # The model (the fake, scripted) loads the skill, reads a document, and runs the script.
+        requests = self.headless_as("alice", [
+            {"tool": "skill", "arguments": {"name": "company-kb"}},
+            {"tool": "read", "arguments": {"file_path": f"{kb}/docs/README.md"}},
+            {"tool": "bash", "arguments": {"command": f"{kb}/scripts/hello.sh", "description": "Run the kb script"}},
+            {"text": "done"},
+        ])
+        self.assertIn(f"- `company-kb`: {description}", self.skill_catalog(requests[0]))
+        results = [m["content"] if isinstance(m["content"], str) else json.dumps(m["content"])
+                   for m in requests[-1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(results), 3, results)
+        self.assertIn(f"Base directory for this skill: {kb}", results[0])
+        self.assertIn("- `docs/`\n- `scripts/`", results[0])
+        self.assertIn("KB_DOC_MARKER: deploys go blue/green.", results[1])
+        self.assertIn("KB_SCRIPT_MARKER ran as alice", results[2])
+
+        # A user's own skill of the same name wins over the site's.
+        self.sh("runuser -u alice -- sh -c 'mkdir -p ~/.dsh/skills/company-kb && printf -- \"---\\nname: company-kb\\n"
+                "description: ALICE_OWN_KB\\n---\\nmine\\n\" > ~/.dsh/skills/company-kb/SKILL.md'")
+        self.assertIn("- `company-kb`: ALICE_OWN_KB", self.skill_catalog(self.headless_as("alice")[0]))
+        self.sh("rm -rf /home/alice/.dsh/skills/company-kb")
+
+        # Adding again replaces it; removing it takes it out of every dsh's list.
+        self.sh("echo extra > /root/kb/docs/more.md")
+        self.assertIn("replaced site skill company-kb: 4 files", self.sh(f"mu-dsh skill add company-kb /root/kb --description {shlex.quote(description)}").stdout)
+        self.assertIn("removed site skill company-kb", self.sh("mu-dsh skill remove company-kb").stdout)
+        self.assertNotIn("company-kb", self.skill_catalog(self.headless_as("alice")[0]) or "")
+        # Links are refused rather than copied.
+        self.sh("ln -s /etc/passwd /root/kb/docs/passwd")
+        refused = self.sh("mu-dsh skill add company-kb /root/kb --description x", check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("passwd is a symbolic link", refused.stderr)
+        self.sh(f"test ! -e {kb} && rm -rf /root/kb")
+
+    def headless_as(self, user: str, turns: list[dict] | None = None) -> list[dict]:
+        """Run `dsh headless` as the user with the fake model playing ``turns``; the
+        recorded requests that offered tools (the agent's, not the session title's)."""
+        self.sh("curl -sf -X DELETE http://127.0.0.1:9000/requests")
+        self.sh("curl -sf -X POST -H 'content-type: application/json' -d @- http://127.0.0.1:9000/script",
+                input=json.dumps({"turns": turns or []}))
+        self.sh(f"runuser -l {user} -c '/var/opt/mu-dsh/dsh/bin/dsh headless \"go\"'", timeout=180)
+        requests = [r for r in self.fake_llm_requests() if r.get("tools")]
+        self.assertTrue(requests, "the agent made no model request")
+        return requests
+
+    @staticmethod
+    def skill_catalog(request: dict) -> str | None:
+        """The skill list dsh gave the model, if any."""
+        text = json.dumps(request["messages"])
+        m = re.search(r"<available_skills>(.*?)</available_skills>", text)
+        return json.loads(f'"{m.group(1)}"') if m else None
+
     def test_11b_codex(self):
         # Not signed in yet: users' dsh lists the Codex models, but calls fail with a pointer to the admin.
         self.assertEqual(self.sh("mu-dsh codex status", check=False).returncode, 1)

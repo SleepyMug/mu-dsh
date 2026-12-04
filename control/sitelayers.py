@@ -85,9 +85,10 @@ def read_plugins(source: Path) -> list[Plugin]:
 
 
 class SiteLayers:
-    def __init__(self, root: Path, plugins_source: Path):
+    def __init__(self, root: Path, plugins_source: Path, skills_dir: Path | None = None):
         self.root = root
         self.plugins_source = plugins_source
+        self.skills_dir = skills_dir
 
     @property
     def bundle_dir(self) -> Path:
@@ -101,7 +102,9 @@ class SiteLayers:
         names = [plugin.name for plugin in plugins]
         files: dict[Path, bytes] = {
             self.bundle_dir / "package.json": managed.bundle_manifest({p.name: p.version for p in plugins}).encode(),
-            self.bundle_dir / "cordis.patch.yml": managed.defaults_text(cfg, names, codex_models).encode(),
+            self.bundle_dir / "cordis.patch.yml": managed.defaults_text(
+                cfg, names, codex_models, str(self.skills_dir) if self.skills_dir else None
+            ).encode(),
         }
         for plugin in plugins:
             for name, content in plugin.files.items():

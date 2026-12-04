@@ -130,6 +130,8 @@ fi
 # Traversable, so users' dsh can read the dsh installs and the gateway reach its own directory.
 install -d -m 0755 "$VAR"
 install -d -m 0700 "$VAR/state" "$VAR/cache"
+# Site skills (mu-dsh skill add): readable by every user's dsh, which lists them.
+install -d -m 0755 "$VAR/skills"
 # The gateway's own state (the shared ChatGPT sign-in, which its relay refreshes).
 install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$VAR/gateway"
 

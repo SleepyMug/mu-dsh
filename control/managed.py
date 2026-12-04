@@ -3,9 +3,9 @@
 * the ``mu-dsh-defaults`` bundle: the model providers (the ``[llm]`` service
   and, when configured, the shared ChatGPT sign-in) and default model, and
   mu-dsh's dsh plugins (the source tree's ``plugins/``, such as
-  ``mu-dsh-files``). Bundles sit below the user's profile patch, so a user
-  may change these in dsh's settings like any shipped default, or turn a
-  plugin off.
+  ``mu-dsh-files``), and the site skills (skills.py). Bundles sit below the
+  user's profile patch, so a user may change these in dsh's settings like any
+  shipped default, or turn a plugin off.
 * the home-level patch ``~/.dsh/cordis.patch.yml``: telemetry and web search
   off. dsh applies it over every profile and refuses settings edits it
   would override.
@@ -33,6 +33,7 @@ RECOVERY_PROFILE = "mu-dsh-recovery"
 ENV_BEGIN = "# >>> mu-dsh managed >>>"
 ENV_END = "# <<< mu-dsh managed <<<"
 LLM_KEY_ENV = "MUDSH_LLM_KEY"
+SKILLS_ROW = "mu-dsh-skills"
 
 _PLAIN_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
@@ -89,8 +90,11 @@ def to_yaml(value: object) -> str:
     return "\n".join(_emit(value, 0)) + "\n"
 
 
-def defaults_entries(config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = ()) -> list[dict]:
-    """``codex_models``: the ``[codex]`` route's models (codexcatalog.py), when it is configured."""
+def defaults_entries(
+    config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = (), skills_dir: str | None = None
+) -> list[dict]:
+    """``codex_models``: the ``[codex]`` route's models (codexcatalog.py), when it is configured.
+    ``skills_dir``: the site skills' directory (skills.py)."""
     providers: dict = {}
     if config.llm:
         llm = config.llm
@@ -131,6 +135,14 @@ def defaults_entries(config: Config, plugins: Sequence[str] = (), codex_models: 
     if plugins:
         # Naming a package mounts both its halves: its host code and its web client code.
         entries.append({"insert": [{"id": name, "name": name} for name in plugins]})
+    if skills_dir:
+        # A second instance of dsh's own filesystem skill provider, on the site directory only;
+        # the user's instance (their own and their projects' skills) is left as it is.
+        entries.append({"insert": [{
+            "id": SKILLS_ROW,
+            "name": "@deepseek-ai/dsh-skill-filesystem",
+            "config": {"providerName": SKILLS_ROW, "includeDefaultRoots": False, "bundledSkillDir": skills_dir},
+        }]})
     return entries
 
 
@@ -146,12 +158,14 @@ def policy_entries(config: Config) -> list[dict]:
     return entries
 
 
-def defaults_text(config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = ()) -> str:
+def defaults_text(
+    config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = (), skills_dir: str | None = None
+) -> str:
     header = (
         "# mu-dsh defaults for every user, from /etc/opt/mu-dsh/config.toml; rewritten on\n"
         "# every reload. A user's own profile patch overrides these rows.\n"
     )
-    return header + to_yaml(defaults_entries(config, plugins, codex_models))
+    return header + to_yaml(defaults_entries(config, plugins, codex_models, skills_dir))
 
 
 def policy_text(config: Config) -> str:

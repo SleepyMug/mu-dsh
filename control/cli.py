@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import time
+from pathlib import Path
 
 from control import controlserver, passwords
 from control.accounts import AccountError, check_name
@@ -17,6 +18,7 @@ from control.dshinstall import InstallError, check_node, check_npm
 from control.passwords import PasswordError
 from control.paths import Paths
 from control.provision import ProvisionError
+from control.skills import SkillError
 from control.users import UserError
 from control.wiring import Services, build_daemon, build_services
 from control.workspace import RECOVER, RESET, RESTART
@@ -175,6 +177,42 @@ def cmd_user_list(s: Services, args) -> int:
     return 0
 
 
+def _size(n: int) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
+
+
+def cmd_skill_add(s: Services, args) -> int:
+    replacing = s.skills.path(args.name).exists()
+    skill = s.skills.add(args.name, Path(args.source), args.description)
+    print(f"{'replaced' if replacing else 'added'} site skill {skill.name}: {skill.files} files, {_size(skill.size)}"
+          f" in {s.skills.path(skill.name)}")
+    print("  every user's dsh lists it in new sessions; anyone on this host can read it")
+    return 0
+
+
+def cmd_skill_list(s: Services, args) -> int:
+    skills = s.skills.list()
+    if not skills:
+        print(f"no site skills in {s.skills.root}")
+        return 0
+    rows = [("NAME", "FILES", "SIZE", "DESCRIPTION")]
+    rows += [(k.name, str(k.files), _size(k.size), k.description.splitlines()[0][:100]) for k in skills]
+    widths = [max(len(r[i]) for r in rows) for i in range(3)]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[3])
+    return 0 if all(k.valid for k in skills) else 1
+
+
+def cmd_skill_remove(s: Services, args) -> int:
+    s.skills.remove(args.name)
+    print(f"removed site skill {args.name}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mu-dsh", description="Multi-user DeepSeek Harness service")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -237,6 +275,19 @@ def build_parser() -> argparse.ArgumentParser:
     kinds.add_argument("--added", dest="kind", action="store_const", const="added", help="only existing accounts it added")
     ls.set_defaults(func=cmd_user_list, kind=None)
 
+    skill = sub.add_parser("skill", help="site skills: knowledge and scripts every user's dsh can use").add_subparsers(
+        dest="skill_command", required=True
+    )
+    sa = skill.add_parser("add", help="copy a directory in as a site skill (again: replace it)")
+    sa.add_argument("name", help="the skill's name, like company-kb")
+    sa.add_argument("source", help="the directory: its own SKILL.md, or --description, says what it is for")
+    sa.add_argument("--description", help="what it is and when to use it; writes a SKILL.md for a directory without one")
+    sa.set_defaults(func=cmd_skill_add)
+    skill.add_parser("list", help="list the site skills").set_defaults(func=cmd_skill_list)
+    sr = skill.add_parser("remove", help="delete a site skill")
+    sr.add_argument("name")
+    sr.set_defaults(func=cmd_skill_remove)
+
     codex = sub.add_parser("codex", help="the ChatGPT sign-in every user's Codex models share").add_subparsers(
         dest="codex_command", required=True
     )
@@ -260,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(build_services(Paths.from_env()), args)
     except (
         UserError, AccountError, PasswordError, ConfigError, InstallError, ProvisionError, CodexAuthError,
-        ConnectionError, TimeoutError,
+        SkillError, ConnectionError, TimeoutError,
     ) as e:
         print(f"mu-dsh: {e}", file=sys.stderr)
         return 1
