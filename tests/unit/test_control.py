@@ -96,7 +96,7 @@ class ConfigTest(unittest.TestCase):
 
     def test_rejects_bad_values(self):
         cases = {
-            'public_url = "http://gw.example:8080/"': 'public_url = "http://gw.example/sub"',
+            'public_url = "http://gw.example:8080/"': 'public_url = "http://gw.example/a/../b"',
             'default_model = "big"': 'default_model = "missing"',
             'listen = "0.0.0.0:8080"': 'listen = "8080"',
             'base_url = "https://llm.example/v1"': 'base_url = "llm.example"',
@@ -117,7 +117,25 @@ class ConfigTest(unittest.TestCase):
 
     def test_public_url_is_optional(self):
         cfg = parse(CONFIG.replace('public_url = "http://gw.example:8080/"', ""))
-        self.assertEqual((cfg.gateway.public_url, cfg.public_host), ("", ""))
+        self.assertEqual((cfg.gateway.public_url, cfg.public_host, cfg.gateway.base_path), ("", "", ""))
+
+    def test_public_url_may_have_a_path(self):
+        self.assertEqual(parse().gateway.base_path, "")
+        for value, base in [("https://example.com/dsh/", "/dsh"), ("https://example.com/tools/dsh", "/tools/dsh")]:
+            cfg = parse(CONFIG.replace('"http://gw.example:8080/"', f'"{value}"'))
+            self.assertEqual((cfg.gateway.public_url, cfg.gateway.base_path, cfg.public_host), (value.rstrip("/"), base, "example.com"))
+        for bad in ["https://example.com/a/../b", "https://example.com//dsh", "https://example.com/d%20sh",
+                    "https://example.com/dsh?x=1", "https://example.com/dsh#top"]:
+            with self.subTest(bad=bad), self.assertRaises(config_mod.ConfigError):
+                parse(CONFIG.replace('"http://gw.example:8080/"', f'"{bad}"'))
+
+    def test_trusted_proxies(self):
+        self.assertEqual(parse().gateway.trusted_proxies, ())
+        cfg = parse(CONFIG.replace('listen = "0.0.0.0:8080"', 'listen = "0.0.0.0:8080"\ntrusted_proxies = ["127.0.0.1", "10.0.0.0/8", "::1/128"]'))
+        self.assertEqual(cfg.gateway.trusted_proxies, ("127.0.0.1", "10.0.0.0/8", "::1"))
+        for bad in ['["proxy.example"]', '["10.0.0.1/8"]', '"127.0.0.1"']:
+            with self.subTest(bad=bad), self.assertRaises(config_mod.ConfigError):
+                parse(CONFIG.replace('listen = "0.0.0.0:8080"', f'listen = "0.0.0.0:8080"\ntrusted_proxies = {bad}'))
 
     def test_dsh_env(self):
         cfg = parse()
@@ -1101,6 +1119,11 @@ class SpecBuilderTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--trusted-host") + 1], "gw.example")
         self.assertEqual(argv.count("--trusted-host"), 1)
 
+    def test_public_url_path_prefixes_dsh_public_url(self):
+        argv = self.build(parse(CONFIG.replace('"http://gw.example:8080/"', '"https://example.com/dsh"'))).argv
+        self.assertEqual(argv[argv.index("--public-url") + 1], "https://example.com/dsh/u/alice/")
+        self.assertEqual(argv[argv.index("--trusted-host") + 1], "example.com")
+
     def test_without_public_url_trusts_own_names(self):
         argv = self.build(parse(CONFIG.replace('public_url = "http://gw.example:8080/"', ""))).argv
         self.assertNotIn("--public-url", argv)
@@ -1282,6 +1305,10 @@ class StateTest(unittest.TestCase):
         self.assertEqual(payload["relay"]["upstream"], "https://llm.example/v1")
         self.assertEqual(payload["node"], "/opt/node/bin/node", "the gateway runs on the configured node")
         self.assertIsNone(payload["relay"]["codex"])
+        self.assertEqual((payload["gateway"]["base_path"], payload["gateway"]["trusted_proxies"]), ("", []))
+        proxied = parse(CONFIG.replace('"http://gw.example:8080/"', '"https://example.com/dsh"\ntrusted_proxies = ["127.0.0.1"]'))
+        gw = state.render(proxied, users, "sec", "/s", status)["gateway"]
+        self.assertEqual((gw["public_url"], gw["base_path"], gw["trusted_proxies"]), ("https://example.com/dsh", "/dsh", ["127.0.0.1"]))
         with_codex = state.render(parse(CONFIG + "\n[codex]\n"), users, "sec", "/s", status, "/var/lib/mu-dsh-gateway/codex.json")
         self.assertEqual(with_codex["relay"]["codex"], {
             "upstream": "https://chatgpt.com/backend-api", "credentials": "/var/lib/mu-dsh-gateway/codex.json",

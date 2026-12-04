@@ -23,6 +23,10 @@ export interface GatewayState {
     listen_host: string
     listen_port: number
     public_url: string
+    /** public_url's path ("/dsh"), or "" at the root: everything is served under it. */
+    base_path: string
+    /** Addresses and networks ("10.0.0.0/8") whose X-Forwarded-For is believed. */
+    trusted_proxies: string[]
     session_max_age_days: number
   }
   session_secret: string

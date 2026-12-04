@@ -77,6 +77,55 @@ api_key = "real-deepseek-key"
 base_url = "http://127.0.0.1:9000/ds/v1/tools"
 """
 
+# The reverse proxies test_17a puts in front of the gateway, configured as the README
+# suggests, at LOCATION ("/" or "/dsh"). The tests' URL has a port other than 80 or 443:
+# nginx must pass $http_host, which keeps it ($host drops it, and dsh then refuses the
+# WebSocket, whose Origin has it). Each logs the address it saw the browser at.
+PROXIES = {
+    "nginx": (
+        "/etc/nginx/conf.d/mu-dsh.conf",
+        """\
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+log_format mu_dsh_clients '$remote_addr';
+
+server {
+    listen 8080;
+    access_log /var/log/nginx/mu-dsh-clients.log mu_dsh_clients;
+
+    location LOCATION {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+    }
+}
+""",
+        "tail -n1 /var/log/nginx/mu-dsh-clients.log",
+    ),
+    "caddy": (
+        "/etc/caddy/Caddyfile",
+        """\
+:8080 {
+    log {
+        output file /var/log/caddy/mu-dsh-clients.log
+        format json
+    }
+    handle LOCATION* {
+        reverse_proxy 127.0.0.1:8081 {
+            flush_interval -1
+        }
+    }
+}
+""",
+        "tail -n1 /var/log/caddy/mu-dsh-clients.log"
+        " | python3 -c 'import json, sys; print(json.load(sys.stdin)[\"request\"][\"remote_ip\"])'",
+    ),
+}
+
 OVERRIDE_DEFAULT_MODEL = """\
 - id: agent-default-model
   config:
@@ -126,6 +175,7 @@ class Browser:
     port: int
     host: str
     jar: dict[tuple[str, str], str] = field(default_factory=dict)  # (name, path) -> value
+    base: str = ""  # the gateway's base path, behind a proxy at a path
 
     @property
     def authority(self) -> str:
@@ -189,9 +239,9 @@ class Browser:
                 raise AssertionError(f"unexpected redirect target {location!r}")
         raise AssertionError(f"too many redirects from {path}")
 
-    def login(self, user: str, password: str) -> Response:
+    def login(self, user: str, password: str, headers: dict | None = None) -> Response:
         body = f"username={user}&password={password}".encode()
-        return self.request("POST", "/login", body, {"Content-Type": "application/x-www-form-urlencoded"})
+        return self.request("POST", f"{self.base}/login", body, {"Content-Type": "application/x-www-form-urlencoded", **(headers or {})})
 
     def websocket_status(self, path: str) -> str:
         key = base64.b64encode(os.urandom(16)).decode()
@@ -895,7 +945,9 @@ class SystemTest(unittest.TestCase):
         for host in (ip, hostname):
             b = Browser(self.vm.http_port, host)
             self.assertEqual(b.login("alice", PASSWORDS["alice"]).status, 303)
-            chain = b.follow("/u/alice/")
+            # Past the Starting page the gateway may show until its next read of gateway.json.
+            chain = wait_until(lambda: (c := b.follow("/u/alice/"))[-1].status != 503 and c, timeout=10, interval=0.25,
+                               what=f"alice's workspace at {host}")
             self.assertEqual(chain[-1].status, 200, (host, [(r.status, r.header("location")) for r in chain]))
             self.assertIn(" 101 ", b.websocket_status("/u/alice/api/remote.mux") + " ")
         # Restore the configured public URL for the remaining tests.
@@ -903,6 +955,76 @@ class SystemTest(unittest.TestCase):
         self.sh("systemctl reload mu-dsh")
         wait_until(lambda: self.dsh_pid(20000) not in (None, old_pid) and self.gateway_state()["users"]["alice"]["up"]
                    and self.signed_in("alice") is not None, what="gw.test trusted again")
+
+    def test_17a_reverse_proxy(self):
+        """nginx and Caddy in front, at the root of a host name and under a path, on a port
+        other than 80/443; the proxy, not a browser, is trusted."""
+        config = self.sh("cat /etc/opt/mu-dsh/config.toml").stdout
+        public = f"http://{PUBLIC_HOST}:{self.vm.http_port}"
+        try:
+            for proxy, (site, text, client_seen) in PROXIES.items():
+                for base in ("", "/dsh"):
+                    with self.subTest(proxy=proxy, base=base or "/"):
+                        # The gateway moves to loopback behind the proxy, which takes the forwarded port.
+                        proxied = (config.replace('listen = "0.0.0.0:8080"', 'listen = "127.0.0.1:8081"\ntrusted_proxies = ["127.0.0.1"]')
+                                   .replace(f'public_url = "{public}"', f'public_url = "{public}{base}"'))
+                        self.reconfigure(proxied, "http://127.0.0.1:8081/healthz")
+                        self.sh("systemctl stop nginx caddy")
+                        self.sh(f"cat > {site}", input=text.replace("LOCATION", base or "/"))
+                        self.sh(f"systemctl start {proxy}")
+                        wait_until(lambda: self.browser().get(f"{base}/healthz").status == 200, what=f"the gateway through {proxy}")
+                        self.check_through_proxy(base, client_seen)
+        finally:
+            self.sh("systemctl stop nginx caddy; rm -f /etc/nginx/conf.d/mu-dsh.conf")
+            self.reconfigure(config, "http://127.0.0.1:8080/healthz")
+
+    def reconfigure(self, config: str, health: str) -> None:
+        """Apply a config with other gateway settings; wait for the gateway, and for alice's dsh
+        to restart if its public URL changed."""
+        public_url = re.compile(r"^public_url = .*$", re.M)
+        restarts = public_url.search(config).group() != public_url.search(self.sh("cat /etc/opt/mu-dsh/config.toml").stdout).group()
+        old_pid = self.dsh_pid(20000)
+        self.sh("cat > /etc/opt/mu-dsh/config.toml", input=config)
+        self.sh("systemctl reload mu-dsh")
+        if restarts:
+            wait_until(lambda: self.dsh_pid(20000) not in (None, old_pid), what="alice's dsh restarted")
+        self.wait_up("alice", "bob")
+        wait_until(lambda: self.sh(f"curl -sf {health}", check=False).returncode == 0, what=f"gateway at {health}")
+
+    def check_through_proxy(self, base: str, client_seen: str) -> None:
+        b = Browser(self.vm.http_port, PUBLIC_HOST, base=base)
+        if base:
+            # The proxy answers what is outside its location itself; the gateway refuses it too.
+            self.assertEqual(self.sh("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/login").stdout, "404")
+            self.assertEqual(b.get(base).header("location"), f"{base}/")
+        # The browser's own X-Forwarded-For proves nothing; the client is the address the proxy saw.
+        self.assertEqual(b.login("alice", "wrong", {"X-Forwarded-For": "203.0.113.7"}).status, 401)
+        seen = wait_until(lambda: self.sh(client_seen, check=False).stdout.strip(), timeout=10, what="the proxy's access log")
+        self.assertRegex(seen, r"^[0-9a-f.:]+$")
+        self.assertNotIn(seen, ("127.0.0.1", "203.0.113.7"))
+        log = self.sh("journalctl --no-pager -u mu-dsh-gateway -n 20").stdout
+        self.assertIn(f'failed login for "alice" from {seen}', log)
+
+        login = b.login("alice", PASSWORDS["alice"])
+        self.assertEqual((login.status, login.header("location")), (303, f"{base}/u/alice/"))
+        self.assertIn(f"Path={base}/;", login.header("set-cookie"))
+        portal = b.get(f"{base}/").body.decode()
+        self.assertIn(f'href="{base}/u/alice/"', portal)
+        chain = wait_until(lambda: (c := b.follow(f"{base}/u/alice/"))[-1].status != 503 and c, timeout=20, interval=0.5,
+                           what="alice's workspace through the proxy")
+        self.assertEqual(chain[-1].status, 200, [(r.status, r.header("location")) for r in chain])
+        html = chain[-1].body.decode()
+        rooted = re.findall(r'(?:src|href)="(/[^"]*)"', html)
+        self.assertEqual([u for u in rooted if not u.startswith(f"{base}/u/alice/")], [], "dsh's page links outside its prefix")
+        self.assertIn(" 101 ", b.websocket_status(f"{base}/u/alice/api/remote.mux") + " ")
+        # The Files tab's browser half and host half.
+        script = re.search(r'\{"id":"mu-dsh-files","url":"([^"]+)"', html)
+        self.assertIsNotNone(script)
+        self.assertEqual(b.get(f"{base}/u/alice/" + script.group(1)).status, 200)
+        file = b.get(f"{base}/u/alice/api/mu-dsh-files.download?path=/home/alice/results/a.txt")
+        self.assertEqual((file.status, file.body), (200, b"alpha"))
+        out = b.request("POST", f"{base}/logout")
+        self.assertEqual(out.header("location"), f"{base}/login")
 
     def test_18_service_restart(self):
         self.sh("systemctl restart mu-dsh", timeout=300)

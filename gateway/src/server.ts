@@ -1,9 +1,16 @@
 // The public gateway: login, logout, account and workspace actions, and
 // per-user proxying under /u/<user>/.
+//
+// Behind a reverse proxy at a path (public_url https://example.com/dsh), the
+// proxy forwards that path unchanged: every route lives under the base path,
+// which the gateway strips before routing and puts back in front of every
+// link, redirect, and cookie path it sends. Paths it handles internally, such
+// as the `next` after sign-in, are without it.
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { SESSION_COOKIE, stripCookie, type Sessions } from './auth.ts'
+import { ClientAddresses } from './clients.ts'
 import type { Control, WorkspaceAction } from './control.ts'
 import type { Logger } from './log.ts'
 import { loginPage, messagePage, passwordPage, portalPage, resetPage, startingPage } from './pages.ts'
@@ -53,7 +60,7 @@ function readForm(req: IncomingMessage): Promise<URLSearchParams> {
   })
 }
 
-/** Only follow `next` back into the signed-in user's own area or account pages. */
+/** Only follow `next` (a path below the base) back into the signed-in user's own area or account pages. */
 function safeNext(next: string | null, user: string): string {
   const home = `/u/${user}/`
   if (next === '/account/password' || next === '/account/reset') return next
@@ -73,6 +80,7 @@ export class Gateway {
   readonly control: Control
   readonly proxy: DshProxy
   readonly log: Logger
+  readonly clients: ClientAddresses
 
   constructor(deps: GatewayDeps) {
     this.state = deps.state
@@ -80,48 +88,73 @@ export class Gateway {
     this.control = deps.control
     this.proxy = deps.proxy
     this.log = deps.log
+    this.clients = new ClientAddresses(() => this.state.current.gateway.trusted_proxies ?? [])
+  }
+
+  /** The base path everything is served under: "/dsh", or "" at the root. */
+  get base(): string {
+    return this.state.current.gateway.base_path ?? ''
+  }
+
+  /** A path below the base, as the browser must ask for it. */
+  at(path: string): string {
+    return this.base + path
+  }
+
+  /** The request's path below the base, or undefined when it is not under it. */
+  private below(pathname: string): string | undefined {
+    const base = this.base
+    if (base === '') return pathname
+    return pathname.startsWith(`${base}/`) ? pathname.slice(base.length) : undefined
   }
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://gateway.invalid')
-    const path = url.pathname
+    const path = this.below(url.pathname)
 
-    if (path === '/healthz') {
+    // Also at the root, for checks that bypass the proxy.
+    if (path === '/healthz' || url.pathname === '/healthz') {
       res.writeHead(200, { 'content-type': 'text/plain' })
       res.end('ok\n')
       return
     }
+    if (path === undefined) {
+      req.resume()
+      if (url.pathname === this.base) return redirect(res, 301, `${this.base}/${url.search}`)
+      return send(res, 404, messagePage(this.base, 'Not found', 'There is nothing here.'))
+    }
     if (path === '/') {
       const user = this.sessions.userFor(req)
-      if (!user) return redirect(res, 302, '/login')
+      if (!user) return redirect(res, 302, this.at('/login'))
       const notice = url.searchParams.get('changed') === 'password' ? 'Your password was changed.' : undefined
-      return send(res, 200, portalPage(user, { notice, mode: this.state.current.users[user]?.mode }))
+      return send(res, 200, portalPage(this.base, user, { notice, mode: this.state.current.users[user]?.mode }))
     }
     if (path === '/account/password') return this.changePassword(req, res)
     if (path === '/account/workspace') return this.workspace(req, res)
     if (path === '/account/reset') {
       const user = this.sessions.userFor(req)
-      if (!user) return redirect(res, 303, `/login?next=${encodeURIComponent('/account/reset')}`)
-      return send(res, 200, resetPage(user))
+      if (!user) return redirect(res, 303, this.at(`/login?next=${encodeURIComponent('/account/reset')}`))
+      return send(res, 200, resetPage(this.base, user))
     }
     if (path === '/login') {
       if (req.method === 'POST') return this.login(req, res)
       const user = this.sessions.userFor(req)
-      if (user) return redirect(res, 302, safeNext(url.searchParams.get('next'), user))
-      return send(res, 200, loginPage({ next: url.searchParams.get('next') ?? undefined }))
+      if (user) return redirect(res, 302, this.at(safeNext(url.searchParams.get('next'), user)))
+      return send(res, 200, loginPage(this.base, { next: url.searchParams.get('next') ?? undefined }))
     }
     if (path === '/logout') {
       req.resume()
-      return redirect(res, 303, '/login', { 'set-cookie': this.sessions.clear() })
+      return redirect(res, 303, this.at('/login'), { 'set-cookie': this.sessions.clear() })
     }
     const m = USER_PATH.exec(path)
     if (m) return this.proxyUser(req, res, m[1], m[2], url)
-    send(res, 404, messagePage('Not found', 'There is nothing here.'))
+    send(res, 404, messagePage(this.base, 'Not found', 'There is nothing here.'))
   }
 
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const url = new URL(req.url ?? '/', 'http://gateway.invalid')
-    const m = USER_PATH.exec(url.pathname)
+    const path = this.below(url.pathname)
+    const m = path === undefined ? null : USER_PATH.exec(path)
     const reject = (status: number, title: string) => {
       socket.end(`HTTP/1.1 ${status} ${title}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`)
     }
@@ -135,39 +168,40 @@ export class Gateway {
     try {
       form = await readForm(req)
     } catch {
-      return send(res, 413, messagePage('Request too large', 'The login form was too large.'))
+      return send(res, 413, messagePage(this.base, 'Request too large', 'The login form was too large.'))
     }
     const username = (form.get('username') ?? '').trim()
     const password = form.get('password') ?? ''
     const next = form.get('next')
     const ok = await this.control.verify(username, password)
+    const client = this.clients.of(req)
     if (!ok || !this.state.current.users[username]?.enabled) {
-      this.log.info(`gateway: failed login for ${JSON.stringify(username)}`)
-      return send(res, 401, loginPage({ error: 'Wrong user name or password.', username, next: next ?? undefined }))
+      this.log.info(`gateway: failed login for ${JSON.stringify(username)} from ${client}`)
+      return send(res, 401, loginPage(this.base, { error: 'Wrong user name or password.', username, next: next ?? undefined }))
     }
-    this.log.info(`gateway: ${username} signed in`)
-    redirect(res, 303, safeNext(next, username), { 'set-cookie': this.sessions.issue(username) })
+    this.log.info(`gateway: ${username} signed in from ${client}`)
+    redirect(res, 303, this.at(safeNext(next, username)), { 'set-cookie': this.sessions.issue(username) })
   }
 
   private async changePassword(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const user = this.sessions.userFor(req)
     if (!user) {
       req.resume()
-      return redirect(res, 303, `/login?next=${encodeURIComponent('/account/password')}`)
+      return redirect(res, 303, this.at(`/login?next=${encodeURIComponent('/account/password')}`))
     }
-    if (req.method !== 'POST') return send(res, 200, passwordPage(user))
+    if (req.method !== 'POST') return send(res, 200, passwordPage(this.base, user))
     let form: URLSearchParams
     try {
       form = await readForm(req)
     } catch {
-      return send(res, 413, messagePage('Request too large', 'The form was too large.'))
+      return send(res, 413, messagePage(this.base, 'Request too large', 'The form was too large.'))
     }
     const next = form.get('new') ?? ''
-    if (next !== (form.get('repeat') ?? '')) return send(res, 400, passwordPage(user, 'The new passwords do not match.'))
+    if (next !== (form.get('repeat') ?? '')) return send(res, 400, passwordPage(this.base, user, 'The new passwords do not match.'))
     const error = await this.control.change(user, form.get('current') ?? '', next)
-    if (error !== undefined) return send(res, 400, passwordPage(user, error))
+    if (error !== undefined) return send(res, 400, passwordPage(this.base, user, error))
     this.log.info(`gateway: ${user} changed their password`)
-    redirect(res, 303, '/?changed=password')
+    redirect(res, 303, this.at('/?changed=password'))
   }
 
   /** Restart the signed-in user's dsh (normally, in recovery mode, or after a settings reset). */
@@ -175,22 +209,22 @@ export class Gateway {
     const user = this.sessions.userFor(req)
     if (req.method !== 'POST' || !user) {
       req.resume()
-      return redirect(res, 303, user ? '/' : '/login')
+      return redirect(res, 303, this.at(user ? '/' : '/login'))
     }
     let form: URLSearchParams
     try {
       form = await readForm(req)
     } catch {
-      return send(res, 413, messagePage('Request too large', 'The form was too large.'))
+      return send(res, 413, messagePage(this.base, 'Request too large', 'The form was too large.'))
     }
     const action = form.get('action') as WorkspaceAction
-    if (!WORKSPACE_ACTIONS.includes(action)) return send(res, 400, messagePage('Unknown action', 'Nothing was changed.'))
+    if (!WORKSPACE_ACTIONS.includes(action)) return send(res, 400, messagePage(this.base, 'Unknown action', 'Nothing was changed.'))
     const error = await this.control.workspace(user, action)
-    if (error !== undefined) return send(res, 503, messagePage('Not restarted', error))
+    if (error !== undefined) return send(res, 503, messagePage(this.base, 'Not restarted', error))
     this.log.info(`gateway: ${user} asked for ${action}`)
     // The old dsh is stopped and gateway.json says so; read it now, not at the next poll.
     this.state.refresh()
-    redirect(res, 303, `/u/${user}/`)
+    redirect(res, 303, this.at(`/u/${user}/`))
   }
 
   private proxyUser(req: IncomingMessage, res: ServerResponse, name: string, rest: string | undefined, url: URL): void {
@@ -198,14 +232,14 @@ export class Gateway {
       req.resume()
       if (location !== undefined) return redirect(res, status, location)
       if (status === 503 && isNavigation(req)) {
-        return send(res, 503, startingPage(name, message || null, this.state.current.users[name]?.mode))
+        return send(res, 503, startingPage(this.base, name, message || null, this.state.current.users[name]?.mode))
       }
       if (!isNavigation(req)) {
         res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
         res.end(`${title}\n`)
         return
       }
-      send(res, status, messagePage(title, message))
+      send(res, status, messagePage(this.base, title, message))
     })
     if (target === undefined) return
 
@@ -216,21 +250,22 @@ export class Gateway {
     const token = this.state.current.users[name]?.token
     this.proxy.http(req, res, target, (upstream) => {
       if (!(isIndex && upstream.statusCode === 401 && token)) return false
-      redirect(res, 302, `/u/${name}/?token=${encodeURIComponent(token)}`, { 'referrer-policy': 'no-referrer' })
+      redirect(res, 302, this.at(`/u/${name}/?token=${encodeURIComponent(token)}`), { 'referrer-policy': 'no-referrer' })
       return true
     })
   }
 
   /** Common checks for /u/<name>/...; returns the proxy target, or calls `deny` and returns undefined. */
   private authorize(req: IncomingMessage, name: string, rest: string | undefined, url: URL, deny: Deny): ProxyTarget | undefined {
-    const prefix = `/u/${name}`
+    // Where this user's dsh is, as the browser sees it: dsh's cookie paths and redirects are moved below it.
+    const prefix = this.at(`/u/${name}`)
     if (rest === undefined) {
       deny(301, 'Moved', '', `${prefix}/${url.search}`)
       return undefined
     }
     const user = this.sessions.userFor(req)
     if (user === undefined) {
-      deny(303, 'Sign in required', '', `/login?next=${encodeURIComponent(url.pathname + url.search)}`)
+      deny(303, 'Sign in required', '', this.at(`/login?next=${encodeURIComponent(`/u/${name}${rest}${url.search}`)}`))
       return undefined
     }
     if (user !== name) {
@@ -246,7 +281,7 @@ export class Gateway {
     const cookie = stripCookie(req.headers.cookie, SESSION_COOKIE)
     if (cookie === undefined) delete headers.cookie
     else headers.cookie = cookie
-    headers['x-forwarded-for'] = req.socket.remoteAddress ?? ''
+    headers['x-forwarded-for'] = this.clients.of(req)
     headers['x-forwarded-proto'] = this.sessions.secure ? 'https' : 'http'
     return { port: record.port, path: rest + url.search, prefix, headers }
   }

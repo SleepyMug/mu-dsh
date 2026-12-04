@@ -1,4 +1,6 @@
-// The few HTML pages the gateway renders itself.
+// The few HTML pages the gateway renders itself. Each takes the gateway's base
+// path ("/dsh" behind a proxy at https://example.com/dsh, "" at the root),
+// which every link starts with.
 
 export function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
@@ -42,13 +44,13 @@ ${head}
 `
 }
 
-export function loginPage(options: { error?: string; next?: string; username?: string } = {}): string {
+export function loginPage(base: string, options: { error?: string; next?: string; username?: string } = {}): string {
   const error = options.error ? `<p class="error" role="alert">${escapeHtml(options.error)}</p>` : ''
   const next = options.next ? `<input type="hidden" name="next" value="${escapeHtml(options.next)}">` : ''
   return layout(
     'Sign in · DeepSeek Harness',
     `<h1>Sign in to DeepSeek Harness</h1>
-${error}<form method="post" action="/login">
+${error}<form method="post" action="${escapeHtml(base)}/login">
 ${next}<label for="username">User name</label>
 <input id="username" name="username" autocomplete="username" required value="${escapeHtml(options.username ?? '')}" autofocus>
 <label for="password">Password</label>
@@ -61,8 +63,8 @@ ${next}<label for="username">User name</label>
 export type Mode = 'normal' | 'recovery'
 
 /** A button that posts one workspace action (see Gateway.workspace). */
-function actionButton(action: string, label: string, primary = false): string {
-  return `<form class="inline" method="post" action="/account/workspace"><input type="hidden" name="action" value="${action}">
+function actionButton(base: string, action: string, label: string, primary = false): string {
+  return `<form class="inline" method="post" action="${escapeHtml(base)}/account/workspace"><input type="hidden" name="action" value="${action}">
 <button type="submit"${primary ? '' : ' class="secondary"'}>${escapeHtml(label)}</button></form>`
 }
 
@@ -70,49 +72,50 @@ const RECOVERY_BANNER = `<p class="banner" role="status"><b>Recovery mode.</b> Y
 <code>~/.env</code> are not loaded. Changes made in dsh's Settings now are temporary and are discarded when you leave
 recovery mode; fix your own files (for example <code>~/.dsh/profiles/web/cordis.patch.yml</code>) instead.</p>`
 
-export function startingPage(user: string, error: string | null, mode: Mode = 'normal'): string {
+export function startingPage(base: string, user: string, error: string | null, mode: Mode = 'normal'): string {
   // Without an error the page refreshes itself until dsh is up; with one, the user chooses.
   const detail = error
     ? `<p class="muted">Your workspace stopped. It is retried automatically; if the problem is in your own
 configuration, start in recovery mode to fix it, or reset your settings.</p>
 <pre class="problem">${escapeHtml(error)}</pre>
-${actionButton('restart', 'Retry now', true)}
-${mode === 'recovery' ? '' : actionButton('recover', 'Start in recovery mode')}
-<a class="button" href="/account/reset">Reset my settings…</a>`
+${actionButton(base, 'restart', 'Retry now', true)}
+${mode === 'recovery' ? '' : actionButton(base, 'recover', 'Start in recovery mode')}
+<a class="button" href="${escapeHtml(base)}/account/reset">Reset my settings…</a>`
     : '<p>This page reloads automatically.</p>'
   return layout(
     'Starting · DeepSeek Harness',
     `<h1>Starting your workspace…</h1>
 ${mode === 'recovery' ? RECOVERY_BANNER : ''}<p>dsh for <b>${escapeHtml(user)}</b> is ${error ? 'not running' : 'starting'}.</p>
-${detail}<form method="post" action="/logout"><button type="submit" class="secondary">Sign out</button></form>`,
+${detail}<form method="post" action="${escapeHtml(base)}/logout"><button type="submit" class="secondary">Sign out</button></form>`,
     error ? '<meta http-equiv="refresh" content="10">' : '<meta http-equiv="refresh" content="2">',
   )
 }
 
-export function messagePage(title: string, message: string): string {
-  return layout(title, `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p><p><a href="/">Home</a></p>`)
+export function messagePage(base: string, title: string, message: string): string {
+  return layout(title, `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p><p><a href="${escapeHtml(base)}/">Home</a></p>`)
 }
 
-export function portalPage(user: string, options: { notice?: string; mode?: Mode } = {}): string {
+export function portalPage(base: string, user: string, options: { notice?: string; mode?: Mode } = {}): string {
+  const b = escapeHtml(base)
   const message = options.notice ? `<p class="ok" role="status">${escapeHtml(options.notice)}</p>` : ''
   const recovery = options.mode === 'recovery'
   return layout(
     'DeepSeek Harness',
     `<h1>Hello, ${escapeHtml(user)}</h1>
 ${recovery ? RECOVERY_BANNER : ''}${message}<nav>
-<a class="primary" href="/u/${escapeHtml(user)}/">Open DeepSeek Harness</a>
-<a href="/account/password">Change password</a>
+<a class="primary" href="${b}/u/${escapeHtml(user)}/">Open DeepSeek Harness</a>
+<a href="${b}/account/password">Change password</a>
 </nav>
 <h2>Workspace</h2>
 <p class="muted">Restarting stops anything your agents are running.</p>
-${recovery ? actionButton('restart', 'Leave recovery mode', true) : actionButton('restart', 'Restart workspace')}
-${recovery ? '' : actionButton('recover', 'Start in recovery mode')}
-<a class="button" href="/account/reset">Reset my settings…</a>
-<form method="post" action="/logout"><button type="submit">Sign out</button></form>`,
+${recovery ? actionButton(base, 'restart', 'Leave recovery mode', true) : actionButton(base, 'restart', 'Restart workspace')}
+${recovery ? '' : actionButton(base, 'recover', 'Start in recovery mode')}
+<a class="button" href="${b}/account/reset">Reset my settings…</a>
+<form method="post" action="${b}/logout"><button type="submit">Sign out</button></form>`,
   )
 }
 
-export function resetPage(user: string): string {
+export function resetPage(base: string, user: string): string {
   return layout(
     'Reset settings · DeepSeek Harness',
     `<h1>Reset my settings</h1>
@@ -120,18 +123,18 @@ export function resetPage(user: string): string {
 <p class="muted">Your settings file <code>~/.dsh/profiles/web/cordis.patch.yml</code> is kept as
 <code>cordis.patch.yml.bak-&lt;time&gt;</code>. Sessions, stored keys and installed plugins are not touched.
 Running agents stop.</p>
-${actionButton('reset', 'Reset and restart', true)}
-<p><a href="/">Cancel</a></p>`,
+${actionButton(base, 'reset', 'Reset and restart', true)}
+<p><a href="${escapeHtml(base)}/">Cancel</a></p>`,
   )
 }
 
-export function passwordPage(user: string, error?: string): string {
+export function passwordPage(base: string, user: string, error?: string): string {
   const message = error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ''
   return layout(
     'Change password · DeepSeek Harness',
     `<h1>Change password</h1>
 <p class="muted">This is the password <b>${escapeHtml(user)}</b> signs in here with. At least 8 characters, and not your user name.</p>
-${message}<form method="post" action="/account/password">
+${message}<form method="post" action="${escapeHtml(base)}/account/password">
 <label for="current">Current password</label>
 <input id="current" name="current" type="password" autocomplete="current-password" required autofocus>
 <label for="new">New password</label>
@@ -140,6 +143,6 @@ ${message}<form method="post" action="/account/password">
 <input id="repeat" name="repeat" type="password" autocomplete="new-password" required>
 <button type="submit">Change password</button>
 </form>
-<p><a href="/">Back</a></p>`,
+<p><a href="${escapeHtml(base)}/">Back</a></p>`,
   )
 }

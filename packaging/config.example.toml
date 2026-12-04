@@ -12,11 +12,17 @@ npm = "/opt/node/bin/npm"
 [gateway]
 # Where browsers connect. Unlike dsh itself, the gateway may bind a wildcard address.
 listen = "0.0.0.0:8080"
-# Optional: the URL users type, without a path, e.g. "https://gw.example.internal".
-# Set it when users reach the gateway through a name or proxy this host does
-# not know itself. Left out, users can open the gateway at any of this host's
-# own IPv4 addresses, its hostname, or its FQDN.
+# Optional: the URL users type, e.g. "https://gw.example.internal". Set it when
+# users reach the gateway through a name or reverse proxy this host does not
+# know itself. Left out, users can open the gateway at any of this host's own
+# IPv4 addresses, its hostname, or its FQDN.
+# Behind a reverse proxy it may have a path ("https://example.com/dsh"): the
+# proxy forwards that path unchanged, and keeps the Host header (README,
+# "Behind a reverse proxy"). An https:// URL makes the sign-in cookie Secure.
 # public_url = "http://gw.example.internal:8080"
+# Optional: reverse proxies, by address or network, whose X-Forwarded-For
+# names the user's address (for logs, and for dsh). Others' is ignored.
+# trusted_proxies = ["127.0.0.1"]
 # Lifetime of a gateway sign-in.
 session_max_age_days = 30
 # Unix group the gateway runs as; it may read /run/mu-dsh/gateway.json.

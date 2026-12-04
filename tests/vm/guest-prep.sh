@@ -6,7 +6,10 @@ DSH_VERSION=$1
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
-apt-get install -y --no-install-recommends python3 curl ca-certificates xz-utils procps iproute2 sudo
+apt-get install -y --no-install-recommends python3 curl ca-certificates xz-utils procps iproute2 sudo nginx caddy
+# nginx and Caddy are the reverse proxies test_17a puts in front of the gateway; off until then.
+systemctl disable --now nginx caddy
+rm -f /etc/nginx/sites-enabled/default
 
 # Node.js from the official tarball (Debian's packaged Node is too old for dsh),
 # in /opt/node and deliberately not on PATH: mu-dsh must use the paths config.toml names.

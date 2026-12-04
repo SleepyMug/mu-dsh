@@ -161,7 +161,7 @@ function fakeDsh(token: string): Server {
       return
     }
     res.writeHead(200, { 'content-type': 'text/plain' })
-    res.end(`dsh ${url.pathname} host=${req.headers.host} gwcookie=${req.headers.cookie?.includes('mu_dsh_session') ?? false}`)
+    res.end(`dsh ${url.pathname} host=${req.headers.host} gwcookie=${req.headers.cookie?.includes('mu_dsh_session') ?? false} xff=${req.headers['x-forwarded-for']}`)
   })
 }
 
@@ -190,7 +190,7 @@ describe('gateway and relay', () => {
     const state: GatewayState = {
       version: 1,
       node: process.execPath,
-      gateway: { listen_host: '127.0.0.1', listen_port: 0, public_url: 'http://gw.test:8080', session_max_age_days: 1 },
+      gateway: { listen_host: '127.0.0.1', listen_port: 0, public_url: 'http://gw.test:8080', base_path: '', trusted_proxies: [], session_max_age_days: 1 },
       session_secret: 'test-secret',
       control_socket: join(dir, 'control.sock'),
       relay: { listen_host: '127.0.0.1', listen_port: 0, upstream: `http://127.0.0.1:${upstreamPort}/v1`, api_key: 'REAL' },
@@ -241,9 +241,10 @@ describe('gateway and relay', () => {
     const dshCookie = String(exchange.headers['set-cookie']?.[0])
     assert.match(dshCookie, /Path=\/u\/alice\//)
 
-    const page = await call(gwPort, 'GET', '/u/alice/api/thing', { cookie: `${session}; ${dshCookie.split(';')[0]}` })
+    // Without trusted proxies, a client's own X-Forwarded-For is ignored.
+    const page = await call(gwPort, 'GET', '/u/alice/api/thing', { cookie: `${session}; ${dshCookie.split(';')[0]}`, 'x-forwarded-for': '203.0.113.7' })
     assert.equal(page.status, 200)
-    assert.equal(page.body, 'dsh /api/thing host=gw.test:8080 gwcookie=false')
+    assert.equal(page.body, 'dsh /api/thing host=gw.test:8080 gwcookie=false xff=127.0.0.1')
 
     const other = await call(gwPort, 'GET', '/u/bob/', { cookie: session })
     assert.equal(other.status, 403)
@@ -253,8 +254,61 @@ describe('gateway and relay', () => {
     assert.equal(slash.headers.location, '/u/alice/')
     assert.deepEqual(
       log.lines.filter((l) => l.startsWith('gateway:')),
-      ['gateway: failed login for "alice"', 'gateway: failed login for "bob"', 'gateway: alice signed in'],
+      ['gateway: failed login for "alice" from 127.0.0.1', 'gateway: failed login for "bob" from 127.0.0.1', 'gateway: alice signed in from 127.0.0.1'],
     )
+  })
+
+  it('serves under the base path of a public_url behind a proxy, and believes trusted proxies', async () => {
+    const original = memory.current
+    memory.set({
+      ...original,
+      gateway: { ...original.gateway, public_url: 'https://example.test/dsh', base_path: '/dsh', trusted_proxies: ['127.0.0.0/8'] },
+    })
+    try {
+      const form = { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '198.51.100.4, 203.0.113.9' }
+      // Outside the base path there is nothing; the base itself gets its slash.
+      assert.equal((await call(gwPort, 'GET', '/login')).status, 404)
+      assert.equal((await call(gwPort, 'GET', '/u/alice/')).status, 404)
+      assert.equal((await call(gwPort, 'GET', '/dsh')).headers.location, '/dsh/')
+      assert.equal((await call(gwPort, 'GET', '/dsh/')).headers.location, '/dsh/login')
+      assert.equal((await call(gwPort, 'GET', '/dsh/healthz')).status, 200)
+      const login = await call(gwPort, 'GET', '/dsh/login')
+      assert.match(login.body, /action="\/dsh\/login"/)
+
+      const anon = await call(gwPort, 'GET', '/dsh/u/alice/api/x?y=1')
+      assert.equal(anon.headers.location, `/dsh/login?next=${encodeURIComponent('/u/alice/api/x?y=1')}`)
+
+      const ok = await call(gwPort, 'POST', '/dsh/login', form, `username=alice&password=secret&next=${encodeURIComponent('/u/alice/api/x?y=1')}`)
+      assert.equal(ok.status, 303)
+      assert.equal(ok.headers.location, '/dsh/u/alice/api/x?y=1')
+      const issued = String(ok.headers['set-cookie']?.[0])
+      assert.match(issued, /; Path=\/dsh\/;/)
+      assert.match(issued, /; Secure$/)
+      const session = issued.split(';')[0]
+
+      const portal = await call(gwPort, 'GET', '/dsh/', { cookie: session })
+      assert.match(portal.body, /href="\/dsh\/u\/alice\/"/)
+      assert.doesNotMatch(portal.body, /(href|action)="\/(?!dsh\/)/)
+
+      const index = await call(gwPort, 'GET', '/dsh/u/alice/', { cookie: session })
+      assert.equal(index.headers.location, '/dsh/u/alice/?token=tok123')
+      const exchange = await call(gwPort, 'GET', '/dsh/u/alice/?token=tok123', { cookie: session })
+      const dshCookie = String(exchange.headers['set-cookie']?.[0])
+      assert.match(dshCookie, /Path=\/dsh\/u\/alice\//)
+      assert.equal((await call(gwPort, 'GET', '/dsh/u/alice', { cookie: session })).headers.location, '/dsh/u/alice/')
+
+      // dsh sees the path below the user's prefix, and the client the trusted proxy names:
+      // the nearest X-Forwarded-For entry that is not itself a trusted proxy.
+      const page = await call(gwPort, 'GET', '/dsh/u/alice/api/thing', { cookie: `${session}; ${dshCookie.split(';')[0]}`, 'x-forwarded-for': '198.51.100.4, 203.0.113.9' })
+      assert.equal(page.body, 'dsh /api/thing host=gw.test:8080 gwcookie=false xff=203.0.113.9')
+      assert.equal(log.lines.at(-1), 'gateway: alice signed in from 203.0.113.9')
+
+      const out = await call(gwPort, 'POST', '/dsh/logout', { cookie: session })
+      assert.equal(out.headers.location, '/dsh/login')
+      assert.match(String(out.headers['set-cookie']?.[0]), /Path=\/dsh\/; Max-Age=0/)
+    } finally {
+      memory.set(original)
+    }
   })
 
   it('serves a portal and lets users change their password', async () => {

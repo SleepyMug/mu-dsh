@@ -69,6 +69,11 @@ export class Sessions {
     return this.state.current.gateway.public_url.startsWith('https:')
   }
 
+  /** The cookie's Path: the gateway's base path, so a proxy's other sites never see it. */
+  get path(): string {
+    return `${this.state.current.gateway.base_path}/`
+  }
+
   /** The signed-in user, if their session is valid and they are still enabled. */
   userFor(req: IncomingMessage): string | undefined {
     const state = this.state.current
@@ -79,11 +84,11 @@ export class Sessions {
   /** A Set-Cookie header signing `user` in. */
   issue(user: string): string {
     const value = createSession(user, this.state.current.session_secret, this.maxAgeSeconds)
-    return `${SESSION_COOKIE}=${value}; Path=/; Max-Age=${this.maxAgeSeconds}; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`
+    return `${SESSION_COOKIE}=${value}; Path=${this.path}; Max-Age=${this.maxAgeSeconds}; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`
   }
 
   /** A Set-Cookie header signing the browser out. */
   clear(): string {
-    return `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`
+    return `${SESSION_COOKIE}=; Path=${this.path}; Max-Age=0; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`
   }
 }

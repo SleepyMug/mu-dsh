@@ -35,7 +35,7 @@ Where sudo's `secure_path` leaves that out (RHEL and Fedora), use
 1. Prerequisites: systemd, `python3` 3.11+ on `PATH`, Node.js 23.6+ with npm (anywhere).
 2. `git clone --recurse-submodules git@github.com:SleepyMug/mu-dsh.git && cd mu-dsh && sudo ./install.sh`
 3. `sudoedit /etc/opt/mu-dsh/config.toml`: `[runtime]` (`node` and `npm` by absolute path), an
-   inference service (`[llm]`, `[codex]` with a `default_model`, or both); optionally `public_url` (left out, users open `http://<any of this host's IPv4 addresses or names>:8080/`).
+   inference service (`[llm]`, `[codex]` with a `default_model`, or both); optionally `public_url` (left out, users open `http://<any of this host's IPv4 addresses or names>:8080/`; behind a reverse proxy, see [Behind a reverse proxy](#behind-a-reverse-proxy)).
 4. `sudo systemctl enable --now mu-dsh` (first start downloads dsh from npm).
 
 **Users** (each has a Unix account, which mu-dsh creates or which already exists, and a web password)
@@ -342,6 +342,82 @@ One key pays for everyone's searches; the relay logs who searched.
    (`?token=`); the supervisor reads the token from dsh's startup output.
 4. dsh's cookie has `Path=/` and a name derived only from the host, so the
    gateway rewrites its path to `/u/<user>/` to keep users' cookies apart.
+
+### Behind a reverse proxy
+
+A TLS-terminating proxy (nginx, Caddy, ...) may serve the gateway at the root
+of a host name or under a path. Set `public_url` to what users type, bind the
+gateway to loopback, and name the proxy in `trusted_proxies`:
+
+```toml
+[gateway]
+listen = "127.0.0.1:8080"
+public_url = "https://example.com/dsh"   # or "https://dsh.example.com"
+trusted_proxies = ["127.0.0.1"]
+```
+
+* **Path.** With a path in `public_url`, everything is under it:
+  `/dsh/login`, `/dsh/u/<user>/`, and the sign-in cookie's `Path=/dsh/`. The
+  proxy forwards the path unchanged (it does not strip `/dsh`); the gateway
+  answers anything outside it with 404. Each dsh is told its full public URL
+  (`https://example.com/dsh/u/<user>/`).
+* **Host.** The proxy must keep the browser's `Host` header as sent,
+  port included: the gateway passes it to dsh, which refuses hosts it does not
+  trust (`public_url`'s) and WebSockets whose `Origin` does not match it.
+  Caddy keeps it; nginx needs `proxy_set_header Host $http_host`. (`$host`
+  drops the port, so on a port other than 80/443 pages load but dsh refuses
+  the WebSocket with 403. `$http_host` is right over HTTP/2 too.)
+* **WebSockets and streams.** dsh's UI runs over a WebSocket, and model
+  replies and the Files tab's watch stream are long-lived responses: the proxy
+  must pass upgrades, not buffer, and allow hour-long reads.
+* **Client address.** From an address in `trusted_proxies`, the gateway takes
+  the user's address from `X-Forwarded-For`: walking back from the nearest
+  entry, the first that is not a trusted proxy (what the browser wrote itself
+  is never believed). It is in the gateway's sign-in log lines and is what dsh
+  receives as `X-Forwarded-For`. From anyone else the header is ignored.
+* **HTTPS.** An `https://` `public_url` makes the sign-in cookie `Secure` and
+  tells dsh the connection is HTTPS (`X-Forwarded-Proto`).
+
+The system tests run both of these (at `/` and at `/dsh`, on a port other
+than 80/443) in front of the gateway.
+
+nginx:
+
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+
+server {
+    listen 443 ssl;
+    server_name example.com;
+    # ssl_certificate ...; ssl_certificate_key ...;
+
+    location /dsh {                          # or "location /" for a host of its own; no trailing
+                                             # slash, or nginx answers /dsh itself, with its own port
+        proxy_pass http://127.0.0.1:8080;    # no URI part: the path passes unchanged
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;      # with the port, if users type one
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        client_max_body_size 100m;
+    }
+}
+```
+
+Caddy (keeps `Host` and sets `X-Forwarded-For` itself):
+
+```
+example.com {
+    handle /dsh* {                           # or no handle block for a host of its own; not handle_path, which strips the path
+        reverse_proxy 127.0.0.1:8080 {
+            flush_interval -1
+        }
+    }
+}
+```
 
 ## Install
 

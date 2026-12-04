@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import tomllib
@@ -39,6 +40,12 @@ class GatewayConfig:
     public_url: str  # normalized, no trailing slash; empty: reachable by any of the host's own addresses
     session_max_age_days: int
     group: str  # group that may read gateway.json
+    trusted_proxies: tuple[str, ...] = ()  # addresses or networks whose X-Forwarded-For the gateway believes
+
+    @property
+    def base_path(self) -> str:
+        """The path the gateway serves under (\"/dsh\" for https://example.com/dsh), or \"\" for the root."""
+        return urlsplit(self.public_url).path
 
 
 @dataclass(frozen=True)
@@ -195,6 +202,31 @@ def _http_url(value: str, where: str) -> str:
     return value.rstrip("/")
 
 
+# One or more path segments of unreserved characters: what a proxy can put mu-dsh under.
+_BASE_PATH = re.compile(r"(/[A-Za-z0-9._~-]+)+")
+
+
+def _public_url(value: str) -> str:
+    url = _http_url(value, "gateway.public_url")
+    parts = urlsplit(url)
+    if parts.query or parts.fragment or url.endswith(("?", "#")):
+        raise ConfigError("gateway.public_url must not have a query or fragment")
+    if parts.path and (
+        not _BASE_PATH.fullmatch(parts.path) or any(seg in (".", "..") for seg in parts.path.split("/"))
+    ):
+        raise ConfigError(f"gateway.public_url: {parts.path!r} is not a plain path like /dsh")
+    return url
+
+
+def _network(value: str, where: str) -> str:
+    """An address (\"127.0.0.1\") or network (\"10.0.0.0/8\"), normalized."""
+    try:
+        network = ipaddress.ip_network(value, strict=True)
+    except ValueError as e:
+        raise ConfigError(f"{where}: {e}") from None
+    return str(network.network_address) if network.num_addresses == 1 else str(network)
+
+
 def _env(table: dict) -> tuple[tuple[str, str], ...]:
     raw = table.get("env", {})
     if not isinstance(raw, dict):
@@ -251,14 +283,13 @@ def parse(data: dict) -> Config:
     gw = _table(data, "gateway")
     public_url = _str(gw, "public_url", "gateway", "")
     if public_url:
-        public_url = _http_url(public_url, "gateway.public_url")
-    if urlsplit(public_url).path not in ("", "/"):
-        raise ConfigError("gateway.public_url must not contain a path; mu-dsh serves from the root")
+        public_url = _public_url(public_url)
     gateway = GatewayConfig(
         listen=Listen.parse(_str(gw, "listen", "gateway", "0.0.0.0:8080"), "gateway.listen"),
         public_url=public_url,
         session_max_age_days=_int(gw, "session_max_age_days", "gateway", 30),
         group=_str(gw, "group", "gateway", "mu-dsh"),
+        trusted_proxies=tuple(_network(n, "gateway.trusted_proxies") for n in _str_list(gw, "trusted_proxies", "gateway", [])),
     )
 
     rl = _table(data, "relay")

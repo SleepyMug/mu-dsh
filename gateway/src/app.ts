@@ -46,7 +46,7 @@ function gatewayServer(gateway: Gateway, log: Logger): Server {
       log.error(`gateway: ${req.method} ${req.url}: ${String(error)}`)
       if (!res.headersSent) {
         res.writeHead(500, { 'content-type': 'text/html; charset=utf-8' })
-        res.end(messagePage('Error', 'Something went wrong.'))
+        res.end(messagePage(gateway.base, 'Error', 'Something went wrong.'))
       } else {
         res.destroy()
       }

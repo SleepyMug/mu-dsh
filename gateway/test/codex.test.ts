@@ -180,7 +180,7 @@ describe('codex relay', () => {
     const state = {
       version: 1,
       node: process.execPath,
-      gateway: { listen_host: '127.0.0.1', listen_port: 0, public_url: '', session_max_age_days: 1 },
+      gateway: { listen_host: '127.0.0.1', listen_port: 0, public_url: '', base_path: '', trusted_proxies: [], session_max_age_days: 1 },
       session_secret: 's',
       control_socket: join(dir, 'none.sock'),
       relay: {
