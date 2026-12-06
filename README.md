@@ -245,7 +245,15 @@ sudo mu-dsh skill remove company-kb
 
 * `skill add` copies the directory to `/var/opt/mu-dsh/skills/company-kb/`,
   root-owned and readable by everyone (scripts stay executable; `.git` is left
-  out; symbolic links are refused). Running it again replaces the skill.
+  out). Running it again replaces the skill.
+* Symbolic links are kept if they point within the skill directory (they are
+  rewritten as relative links, so they point into the copy), or if they are
+  absolute and point to something only root can change: the target and every
+  directory on its real path owned by root and writable by no one else, and,
+  for a directory, everything in it too. Others are refused: dsh follows links
+  in site skills, so they would let another account change what every user's
+  agents read and run. `skill list` checks the links again and marks a skill
+  invalid when one no longer qualifies (e.g. its target changed owner).
 * A skill is dsh's usual format: a `SKILL.md` (frontmatter `name` and
   `description`, then instructions) and the files it refers to. A directory
   without one gets a `SKILL.md` from `--description`, saying what the skill is

@@ -694,12 +694,27 @@ class SystemTest(unittest.TestCase):
         self.assertIn("replaced site skill company-kb: 4 files", self.sh(f"mu-dsh skill add company-kb /root/kb --description {shlex.quote(description)}").stdout)
         self.assertIn("removed site skill company-kb", self.sh("mu-dsh skill remove company-kb").stdout)
         self.assertNotIn("company-kb", self.skill_catalog(self.headless_as("alice")[0]) or "")
-        # Links are refused rather than copied.
-        self.sh("ln -s /etc/passwd /root/kb/docs/passwd")
+        # Links: within the skill (made relative, into the copy), or absolute to what only root can change.
+        self.sh("mkdir -p /srv/tools && printf '#!/bin/sh\\necho TOOL\\n' > /srv/tools/tool.sh && chmod 755 /srv/tools/tool.sh"
+                " && ln -s /root/kb/docs/README.md /root/kb/scripts/readme && ln -s /srv/tools/tool.sh /root/kb/scripts/tool"
+                " && ln -s /srv/tools /root/kb/tools")
+        self.sh("mu-dsh skill add company-kb /root/kb --description x")
+        self.assertEqual(self.sh(f"readlink {kb}/scripts/readme {kb}/scripts/tool {kb}/tools").stdout.split(),
+                         ["../docs/README.md", "/srv/tools/tool.sh", "/srv/tools"])
+        self.assertEqual(self.sh(f"runuser -u alice -- {kb}/scripts/tool").stdout.strip(), "TOOL")
+        self.assertEqual(self.sh("stat -c '%U %a' /srv/tools/tool.sh").stdout.split(), ["root", "755"], "left as it was")
+        # Once another account could change the target, skill list says so, and add refuses it.
+        self.sh("chown alice /srv/tools/tool.sh")
+        listed = self.sh("mu-dsh skill list", check=False)
+        self.assertEqual(listed.returncode, 1)
+        self.assertRegex(listed.stdout, r"invalid: /var/opt/mu-dsh/skills/company-kb/\S+ -> /srv/tools\S*: /srv/tools/tool.sh is owned by alice, not root")
         refused = self.sh("mu-dsh skill add company-kb /root/kb --description x", check=False)
         self.assertEqual(refused.returncode, 1)
-        self.assertIn("passwd is a symbolic link", refused.stderr)
-        self.sh(f"test ! -e {kb} && rm -rf /root/kb")
+        self.assertIn("/srv/tools/tool.sh is owned by alice, not root", refused.stderr)
+        self.sh("rm /root/kb/scripts/tool /root/kb/tools && ln -s ../../../etc/passwd /root/kb/docs/passwd")
+        refused = self.sh("mu-dsh skill add company-kb /root/kb --description x", check=False)
+        self.assertIn("leaves the skill directory; only an absolute link may point outside it", refused.stderr)
+        self.sh("mu-dsh skill remove company-kb && rm -rf /root/kb /srv/tools")
 
     def headless_as(self, user: str, turns: list[dict] | None = None) -> list[dict]:
         """Run `dsh headless` as the user with the fake model playing ``turns``; the

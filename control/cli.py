@@ -200,7 +200,8 @@ def cmd_skill_list(s: Services, args) -> int:
         print(f"no site skills in {s.skills.root}")
         return 0
     rows = [("NAME", "FILES", "SIZE", "DESCRIPTION")]
-    rows += [(k.name, str(k.files), _size(k.size), k.description.splitlines()[0][:100]) for k in skills]
+    # What is wrong with an invalid one is shown in full.
+    rows += [(k.name, str(k.files), _size(k.size), k.description.splitlines()[0][: 100 if k.valid else None]) for k in skills]
     widths = [max(len(r[i]) for r in rows) for i in range(3)]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[3])

@@ -12,12 +12,21 @@ tells the model the skill's directory when it loads one.
 readable by every local account, scripts kept executable, ``.git`` left
 out; it writes a ``SKILL.md`` from ``--description`` when the directory has
 none. dsh watches the directory, so changes need no restart.
+
+Symbolic links are copied as links when they point within the skill
+(rewritten as relative links, so they point into the copy), or when they are
+absolute and point to something only root can change: the target and every
+directory on its real path root-owned and writable by no one else, and for a
+directory, everything in it too. dsh follows links in site skills as
+trusted, so anything else would let another account change what every
+user's agents read and run. ``skill list`` checks the links again.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -35,6 +44,61 @@ LISTED_ENTRIES = 40  # at most this many of the directory's entries named in a g
 
 class SkillError(Exception):
     pass
+
+
+def _inside(path: Path, base: Path) -> bool:
+    return path == base or base in path.parents
+
+
+def _changeable(path: Path, st: os.stat_result) -> str | None:
+    """Why someone other than root could change ``path``, or None."""
+    if st.st_uid != 0:
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name
+        except KeyError:
+            owner = f"uid {st.st_uid}"
+        return f"{path} is owned by {owner}, not root"
+    if st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid != 0):
+        return f"{path} is writable by {'others' if st.st_mode & 0o002 else 'its group'}"
+    return None
+
+
+def untrusted(target: Path) -> str | None:
+    """Why someone other than root could change ``target`` (a real path: no links in
+    it), or None: it and every directory above it, and for a directory everything in
+    it, are root's alone. Links inside a directory may only point within it."""
+    for path in [*reversed(target.parents), target]:
+        if why := _changeable(path, path.stat()):
+            return why
+    if not target.is_dir():
+        return None
+    for top, dirs, files in os.walk(target):
+        for entry in [*dirs, *files]:
+            path = Path(top, entry)
+            st = path.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                if not _inside(Path(os.path.realpath(path)), target):
+                    return f"{path}, in it, links out of it"
+            elif why := _changeable(path, st):
+                return why
+    return None
+
+
+def link_problem(link: Path, base: Path) -> str | None:
+    """Why the symbolic link ``link``, in the skill directory ``base`` (a real path),
+    may not be kept, or None."""
+    text = os.readlink(link)
+    try:
+        target = Path(os.path.realpath(link, strict=True))
+    except (OSError, RuntimeError):
+        return f"{link} -> {text} points to nothing"
+    if _inside(target, base):
+        return None
+    if not os.path.isabs(text):
+        return f"{link} -> {text} leaves the skill directory; only an absolute link may point outside it"
+    if why := untrusted(target):
+        return f"{link} -> {text}: {why}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -138,7 +202,12 @@ class SiteSkills:
             description = description.strip()
             if not description or len(description) > MAX_DESCRIPTION:
                 raise SkillError(f"--description must be 1 to {MAX_DESCRIPTION} characters")
-        self._check_tree(source)
+        if problems := self._problems(source):
+            more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
+            raise SkillError(
+                "cannot copy " + "; ".join(problems[:5]) + more + ". Links may point within the skill directory,"
+                " or be absolute and point to files only root can change"
+            )
 
         self.staging.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.staging, 0o700)
@@ -148,6 +217,7 @@ class SiteSkills:
             shutil.rmtree(leftover, ignore_errors=True)
         try:
             shutil.copytree(source, new, symlinks=True, ignore=shutil.ignore_patterns(*SKIPPED))
+            self._relink(source, new)
             if description is not None:
                 (new / SKILL_FILE).write_text(skill_text(name, description, self._entries(new)), encoding="utf-8")
             self._seal(new)
@@ -184,22 +254,39 @@ class SiteSkills:
         return fields["description"]
 
     @staticmethod
-    def _check_tree(source: Path) -> None:
-        """Only directories and regular files: a symlink would point users' agents at
-        whatever it names, and devices or sockets are no knowledge."""
+    def _problems(directory: Path) -> list[str]:
+        """What may not be in a skill: links but those link_problem() allows, and anything
+        that is not a directory or a regular file (devices and sockets are no knowledge)."""
+        base = Path(os.path.realpath(directory))
         problems = []
-        for top, dirs, files in os.walk(source):
+        for top, dirs, files in os.walk(directory):  # does not descend into linked directories
             dirs[:] = [d for d in dirs if d not in SKIPPED]
             for entry in [*dirs, *files]:
                 path = Path(top, entry)
                 mode = path.lstat().st_mode
                 if stat.S_ISLNK(mode):
-                    problems.append(f"{path} is a symbolic link")
+                    if why := link_problem(path, base):
+                        problems.append(why)
                 elif not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                     problems.append(f"{path} is not a regular file")
-        if problems:
-            more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
-            raise SkillError("cannot copy " + "; ".join(problems[:5]) + more + "; replace links with what they point to")
+        return problems
+
+    @staticmethod
+    def _relink(source: Path, copy: Path) -> None:
+        """Point the copy's links within the skill at the copy: as relative links, which
+        absolute ones into the source, or relative ones naming its directory, are not."""
+        for top, dirs, files in os.walk(copy):
+            for entry in [*dirs, *files]:
+                link = Path(top, entry)
+                if not link.is_symlink():
+                    continue
+                target = Path(os.path.realpath(source / link.relative_to(copy)))
+                if not _inside(target, source):
+                    continue  # absolute, to root's files: kept as it is
+                relative = os.path.relpath(copy / target.relative_to(source), link.parent)
+                if os.readlink(link) != relative:
+                    link.unlink()
+                    os.symlink(relative, link)
 
     @staticmethod
     def _entries(directory: Path) -> list[str]:
@@ -210,7 +297,13 @@ class SiteSkills:
         """Root-owned, readable by everyone, writable by no one else; executables stay executable."""
         as_root = os.geteuid() == 0
         for top, dirs, files in os.walk(directory):
-            for path in [Path(top), *(Path(top, f) for f in files)]:
+            for path in [Path(top), *(Path(top, f) for f in files), *(Path(top, d) for d in dirs)]:
+                if path.is_symlink():  # never through a link: it may name a system file
+                    if as_root:
+                        os.lchown(path, 0, 0)
+                    continue
+                if path != Path(top) and path.is_dir():
+                    continue  # a directory is sealed as its own top
                 if as_root:
                     os.chown(path, 0, 0)
                 mode = path.stat().st_mode
@@ -225,6 +318,8 @@ class SiteSkills:
         skill_file = directory / SKILL_FILE
         try:
             description = self._check_skill_file(directory.name, skill_file.read_text(encoding="utf-8", errors="replace"), skill_file)
+            if problems := self._problems(directory):
+                return Skill(directory.name, f"invalid: {problems[0]}", files, size, valid=False)
             return Skill(directory.name, description, files, size)
         except FileNotFoundError:
             return Skill(directory.name, f"invalid: no {SKILL_FILE}", files, size, valid=False)

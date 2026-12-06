@@ -389,12 +389,56 @@ class SkillsTest(unittest.TestCase):
         for bad in ["Company", "company_kb", "-kb", "a--b", "x" * 65]:
             with self.subTest(bad=bad), self.assertRaisesRegex(SkillError, "invalid skill name"):
                 self.skills.add(bad, self.src, "d")
-        os.symlink("/etc/passwd", self.src / "docs" / "passwd")
-        with self.assertRaisesRegex(SkillError, "passwd is a symbolic link"):
+        os.mkfifo(self.src / "docs" / "pipe")
+        with self.assertRaisesRegex(SkillError, "pipe is not a regular file"):
             self.skills.add("company-kb", self.src, "d")
         self.assertFalse((self.skills.root / "company-kb").exists())
         with self.assertRaisesRegex(SkillError, "is not a directory"):
             self.skills.add("company-kb", self.tmp / "missing", "d")
+
+    def test_links_within_the_skill_are_kept_pointing_into_the_copy(self):
+        os.symlink("README.md", self.src / "docs" / "latest")  # relative, inside
+        os.symlink(self.src / "docs" / "README.md", self.src / "scripts" / "doc")  # absolute, into the source
+        os.symlink("../../kb/docs/README.md", self.src / "docs" / "again")  # relative, naming the source directory
+        os.symlink("../docs", self.src / "scripts" / "docs")  # a directory
+        target = self.skills.root / "company-kb"
+        self.assertEqual(self.skills.add("company-kb", self.src, "d").valid, True)
+        links = {p.relative_to(target).as_posix(): os.readlink(p) for p in target.rglob("*") if p.is_symlink()}
+        self.assertEqual(links, {"docs/latest": "README.md", "docs/again": "README.md",
+                                 "scripts/doc": "../docs/README.md", "scripts/docs": "../docs"})
+        for link in links:
+            self.assertTrue(Path(os.path.realpath(target / link)).is_relative_to(target), link)
+
+    def test_links_out_of_the_skill(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("mine")
+        for link, text, refusal in [
+            ("rel", "../../outside.txt", "leaves the skill directory; only an absolute link may point outside it"),
+            ("abs", str(outside), "is owned by .*, not root|is writable by others"),  # under /tmp, the latter
+            ("gone", str(self.tmp / "missing"), "points to nothing"),
+        ]:
+            with self.subTest(link=link):
+                os.symlink(text, self.src / "docs" / link)
+                with self.assertRaisesRegex(SkillError, refusal):
+                    self.skills.add("company-kb", self.src, "d")
+                (self.src / "docs" / link).unlink()
+        if os.getuid() == 0 or os.stat(outside).st_uid == 0:
+            self.skipTest("needs to run as a user other than root")
+        # Absolute links to what only root can change are kept as they are.
+        trusted = next((p for p in ("/etc/hostname", "/etc/passwd") if os.path.isfile(p) and skills_mod.untrusted(Path(os.path.realpath(p))) is None), None)
+        if trusted is None:
+            self.skipTest("no root-owned file to link to")
+        os.symlink(trusted, self.src / "docs" / "host")
+        self.skills.add("company-kb", self.src, "d")
+        installed = self.skills.root / "company-kb" / "docs" / "host"
+        self.assertEqual(os.readlink(installed), trusted)
+        self.assertTrue(self.skills.list()[0].valid)
+        # skill list checks the links again: one added later that goes outside is flagged.
+        os.symlink(outside, self.skills.root / "company-kb" / "docs" / "later")
+        listed = self.skills.list()[0]
+        self.assertFalse(listed.valid)
+        self.assertIn("later ->", listed.description)
+        self.assertRegex(listed.description, "not root|writable by others")
 
     def test_remove_and_list_invalid(self):
         self.skills.add("company-kb", self.src, "d")
