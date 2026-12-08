@@ -422,6 +422,14 @@ class SkillsTest(unittest.TestCase):
                 with self.assertRaisesRegex(SkillError, refusal):
                     self.skills.add("company-kb", self.src, "d")
                 (self.src / "docs" / link).unlink()
+        # Where a link points is judged one step on, with the directories on the way really
+        # resolved: `tools/..` goes where tools' target's parent is, not back into docs/.
+        os.symlink("/etc", self.src / "docs" / "tools")
+        os.symlink("tools/../README.md", self.src / "docs" / "sneaky")
+        with self.assertRaisesRegex(SkillError, r"sneaky -> tools/\.\./README\.md leaves the skill directory"):
+            self.skills.add("company-kb", self.src, "d")
+        (self.src / "docs" / "tools").unlink()
+        (self.src / "docs" / "sneaky").unlink()
         if os.getuid() == 0 or os.stat(outside).st_uid == 0:
             self.skipTest("needs to run as a user other than root")
         # Absolute links to what only root can change are kept as they are.
@@ -429,9 +437,12 @@ class SkillsTest(unittest.TestCase):
         if trusted is None:
             self.skipTest("no root-owned file to link to")
         os.symlink(trusted, self.src / "docs" / "host")
+        # A link within the skill to that link is fine too: each link is judged by where it points.
+        os.symlink("host", self.src / "docs" / "alias")
         self.skills.add("company-kb", self.src, "d")
         installed = self.skills.root / "company-kb" / "docs" / "host"
         self.assertEqual(os.readlink(installed), trusted)
+        self.assertEqual(os.readlink(installed.with_name("alias")), "host")
         self.assertTrue(self.skills.list()[0].valid)
         # skill list checks the links again: one added later that goes outside is flagged.
         os.symlink(outside, self.skills.root / "company-kb" / "docs" / "later")

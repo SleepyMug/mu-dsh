@@ -13,8 +13,9 @@ readable by every local account, scripts kept executable, ``.git`` left
 out; it writes a ``SKILL.md`` from ``--description`` when the directory has
 none. dsh watches the directory, so changes need no restart.
 
-Symbolic links are copied as links when they point within the skill
-(rewritten as relative links, so they point into the copy), or when they are
+Symbolic links are copied as links when they point within the skill, to a
+file, a directory, or another link there (which is judged on its own);
+they are rewritten as relative links, so they point into the copy. Or when they are
 absolute and point to something only root can change: the target and every
 directory on its real path root-owned and writable by no one else, and for a
 directory, everything in it too. dsh follows links in site skills as
@@ -84,18 +85,31 @@ def untrusted(target: Path) -> str | None:
     return None
 
 
+def pointee(link: Path) -> Path:
+    """What ``link`` names, one step on: the directories on the way resolved (so ``a/..``
+    goes where it really goes), its last component not followed. If that is a link too,
+    it is judged on its own."""
+    step = link.parent / os.readlink(link)
+    if step.name in ("", ".", ".."):
+        return Path(os.path.realpath(step))
+    return Path(os.path.realpath(step.parent)) / step.name
+
+
 def link_problem(link: Path, base: Path) -> str | None:
     """Why the symbolic link ``link``, in the skill directory ``base`` (a real path),
-    may not be kept, or None."""
+    may not be kept, or None. A link may point within the skill (to a file, a directory,
+    or another link there, itself judged by this), or out of it by an absolute path to
+    what only root can change."""
     text = os.readlink(link)
+    named = pointee(link)
+    if _inside(named, base):
+        return None if os.path.lexists(named) else f"{link} -> {text} points to nothing"
+    if not os.path.isabs(text):
+        return f"{link} -> {text} leaves the skill directory; only an absolute link may point outside it"
     try:
         target = Path(os.path.realpath(link, strict=True))
     except (OSError, RuntimeError):
         return f"{link} -> {text} points to nothing"
-    if _inside(target, base):
-        return None
-    if not os.path.isabs(text):
-        return f"{link} -> {text} leaves the skill directory; only an absolute link may point outside it"
     if why := untrusted(target):
         return f"{link} -> {text}: {why}"
     return None
@@ -280,10 +294,10 @@ class SiteSkills:
                 link = Path(top, entry)
                 if not link.is_symlink():
                     continue
-                target = Path(os.path.realpath(source / link.relative_to(copy)))
-                if not _inside(target, source):
+                named = pointee(source / link.relative_to(copy))
+                if not _inside(named, source):
                     continue  # absolute, to root's files: kept as it is
-                relative = os.path.relpath(copy / target.relative_to(source), link.parent)
+                relative = os.path.relpath(copy / named.relative_to(source), link.parent)
                 if os.readlink(link) != relative:
                     link.unlink()
                     os.symlink(relative, link)
