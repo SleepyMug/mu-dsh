@@ -22,7 +22,10 @@ export interface GatewayState {
   gateway: {
     listen_host: string
     listen_port: number
+    /** The main public URL, which dsh advertises; "" when none is set. */
     public_url: string
+    /** Every public URL, the main one first: which hosts browsers reach over HTTPS. */
+    public_urls?: string[]
     /** public_url's path ("/dsh"), or "" at the root: everything is served under it. */
     base_path: string
     /** Addresses and networks ("10.0.0.0/8") whose X-Forwarded-For is believed. */

@@ -6,7 +6,7 @@ plane and the Node gateway. Format (version 1)::
     {
       "version": 1,
       "node": "/abs/path/to/node",
-      "gateway": {"listen_host", "listen_port", "public_url", "base_path",
+      "gateway": {"listen_host", "listen_port", "public_url", "public_urls", "base_path",
                   "trusted_proxies", "session_max_age_days"},
       "session_secret": "...",
       "control_socket": "/run/mu-dsh/control.sock",
@@ -20,7 +20,9 @@ plane and the Node gateway. Format (version 1)::
 
 ``node`` is the configured Node.js, which `mu-dsh gateway` runs the gateway
 with (config.toml itself is root's alone). ``token`` is the user's current dsh
-launch token, or null while it is not up. ``base_path`` is public_url's
+launch token, or null while it is not up. ``public_url`` is the main public
+URL, ``public_urls`` every one (the main first), whose schemes say which
+hosts browsers reach over HTTPS. ``base_path`` is their shared
 path ("/dsh", or "" for the root): the gateway serves everything under it.
 ``trusted_proxies`` lists the addresses and networks ("10.0.0.0/8") whose
 X-Forwarded-For the gateway believes.
@@ -62,6 +64,7 @@ def render(
             "listen_host": config.gateway.listen.host,
             "listen_port": config.gateway.listen.port,
             "public_url": config.gateway.public_url,
+            "public_urls": list(config.gateway.public_urls),
             "base_path": config.gateway.base_path,
             "trusted_proxies": list(config.gateway.trusted_proxies),
             "session_max_age_days": config.gateway.session_max_age_days,

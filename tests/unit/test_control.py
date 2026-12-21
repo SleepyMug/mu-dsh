@@ -131,6 +131,25 @@ class ConfigTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(config_mod.ConfigError):
                 parse(CONFIG.replace('"http://gw.example:8080/"', f'"{bad}"'))
 
+    def test_public_url_may_be_a_list(self):
+        self.assertEqual(parse().gateway.public_urls, ("http://gw.example:8080",))
+        cfg = parse(CONFIG.replace('"http://gw.example:8080/"', '["https://dream.example/mu-dsh", "http://gw.example:8080/mu-dsh/"]'))
+        self.assertEqual(cfg.gateway.public_url, "https://dream.example/mu-dsh", "the first is the main one")
+        self.assertEqual(cfg.gateway.public_urls, ("https://dream.example/mu-dsh", "http://gw.example:8080/mu-dsh"))
+        self.assertEqual((cfg.gateway.base_path, cfg.public_hosts), ("/mu-dsh", ["dream.example", "gw.example"]))
+        same_host = parse(CONFIG.replace('"http://gw.example:8080/"', '["https://gw.example", "http://gw.example:8080"]'))
+        self.assertEqual(same_host.public_hosts, ["gw.example"])
+        for bad, message in [
+            ('["https://a.example/x", "https://b.example/y"]', "same path"),
+            ('["https://a.example/x", "https://b.example"]', "same path"),
+            ('["https://a.example", "http://A.example:443"]', "same host and port"),
+            ('["https://a.example", ""]', "a URL, or a list of URLs"),
+            ("8080", "a URL, or a list of URLs"),
+        ]:
+            with self.subTest(bad=bad), self.assertRaisesRegex(config_mod.ConfigError, message):
+                parse(CONFIG.replace('"http://gw.example:8080/"', bad))
+        self.assertEqual(parse(CONFIG.replace('"http://gw.example:8080/"', "[]")).gateway.public_urls, ())
+
     def test_trusted_proxies(self):
         self.assertEqual(parse().gateway.trusted_proxies, ())
         cfg = parse(CONFIG.replace('listen = "0.0.0.0:8080"', 'listen = "0.0.0.0:8080"\ntrusted_proxies = ["127.0.0.1", "10.0.0.0/8", "::1/128"]'))
@@ -1260,6 +1279,13 @@ class SpecBuilderTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--trusted-host") + 1], "gw.example")
         self.assertEqual(argv.count("--trusted-host"), 1)
 
+    def test_every_public_url_host_is_trusted(self):
+        cfg = parse(CONFIG.replace('"http://gw.example:8080/"', '["https://dream.example/mu-dsh", "http://gw.example:8080/mu-dsh"]'))
+        argv = self.build(cfg).argv
+        self.assertEqual(argv[argv.index("--public-url") + 1], "https://dream.example/mu-dsh/u/alice/", "the main one is advertised")
+        self.assertEqual(argv.count("--public-url"), 1)
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "--trusted-host"], ["dream.example", "gw.example"])
+
     def test_public_url_path_prefixes_dsh_public_url(self):
         argv = self.build(parse(CONFIG.replace('"http://gw.example:8080/"', '"https://example.com/dsh"'))).argv
         self.assertEqual(argv[argv.index("--public-url") + 1], "https://example.com/dsh/u/alice/")
@@ -1447,6 +1473,7 @@ class StateTest(unittest.TestCase):
         self.assertEqual(payload["node"], "/opt/node/bin/node", "the gateway runs on the configured node")
         self.assertIsNone(payload["relay"]["codex"])
         self.assertEqual((payload["gateway"]["base_path"], payload["gateway"]["trusted_proxies"]), ("", []))
+        self.assertEqual(payload["gateway"]["public_urls"], ["http://gw.example:8080"])
         proxied = parse(CONFIG.replace('"http://gw.example:8080/"', '"https://example.com/dsh"\ntrusted_proxies = ["127.0.0.1"]'))
         gw = state.render(proxied, users, "sec", "/s", status)["gateway"]
         self.assertEqual((gw["public_url"], gw["base_path"], gw["trusted_proxies"]), ("https://example.com/dsh", "/dsh", ["127.0.0.1"]))

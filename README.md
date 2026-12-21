@@ -373,9 +373,10 @@ One key pays for everyone's searches; the relay logs who searched.
 
 ### How sign-in works
 
-0. dsh only accepts requests whose `Host` is one it trusts. With `public_url`
-   set, that is its host name; without it, each dsh trusts the machine's own
-   global IPv4 addresses, hostname, and FQDN (found at start or reload).
+0. dsh only accepts requests whose `Host` is one it trusts (and WebSockets
+   whose `Origin` matches it). With `public_url` set, those are its host names;
+   without it, each dsh trusts the machine's own global IPv4 addresses,
+   hostname, and FQDN (found at start or reload). Loopback names always work.
 1. `POST /login` asks the daemon to check the web password and sets the
    gateway's `mu_dsh_session` cookie.
 2. `/u/<user>/*` is proxied only for that user. The original `Host` header is
@@ -421,6 +422,14 @@ trusted_proxies = ["127.0.0.1"]
   receives as `X-Forwarded-For`. From anyone else the header is ignored.
 * **HTTPS.** An `https://` `public_url` makes the sign-in cookie `Secure` and
   tells dsh the connection is HTTPS (`X-Forwarded-Proto`).
+* **Several names.** `public_url` may be a list, when users reach the gateway
+  by more than one name, e.g. through a proxy and through an ssh tunnel:
+  `public_url = ["https://example.com/dsh", "http://gw.internal:8080/dsh"]`.
+  Every one's host is trusted by dsh; all must have the same path (the
+  gateway serves under one); the first is the address dsh advertises. Each
+  request is HTTPS or not by the URL whose host and port the browser used
+  (the first for any other), so the cookie is `Secure` only where the browser
+  is on `https://`. A sign-in belongs to the name it was made on.
 
 The system tests run both of these (at `/` and at `/dsh`, on a port other
 than 80/443) in front of the gateway.

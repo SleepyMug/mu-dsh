@@ -37,10 +37,11 @@ class Listen:
 @dataclass(frozen=True)
 class GatewayConfig:
     listen: Listen
-    public_url: str  # normalized, no trailing slash; empty: reachable by any of the host's own addresses
+    public_url: str  # the main one, normalized, no trailing slash; empty: reachable by any of the host's own addresses
     session_max_age_days: int
     group: str  # group that may read gateway.json
     trusted_proxies: tuple[str, ...] = ()  # addresses or networks whose X-Forwarded-For the gateway believes
+    public_urls: tuple[str, ...] = ()  # every URL users reach it at, the main one first; all share one path
 
     @property
     def base_path(self) -> str:
@@ -143,6 +144,11 @@ class Config:
     def public_host(self) -> str:
         return urlsplit(self.gateway.public_url).hostname or ""
 
+    @property
+    def public_hosts(self) -> list[str]:
+        """The host names of every public URL, each once, the main one's first."""
+        return list(dict.fromkeys(urlsplit(u).hostname or "" for u in self.gateway.public_urls))
+
 
 # Packages whose npm install scripts dsh needs (as of dsh 0.2.1-rc.5); npm >= 11.20
 # skips dependency install scripts that are not allowed by name.
@@ -218,6 +224,30 @@ def _public_url(value: str) -> str:
     return url
 
 
+def _public_urls(raw: object) -> tuple[str, ...]:
+    """``public_url``: one URL, or a list of them, the main one first (what dsh advertises)."""
+    if isinstance(raw, str):
+        raw = [raw] if raw else []
+    if not isinstance(raw, list) or not all(isinstance(u, str) and u for u in raw):
+        raise ConfigError('gateway.public_url must be a URL, or a list of URLs ["https://...", "http://..."]')
+    urls = tuple(_public_url(u) for u in raw)
+    paths = {urlsplit(u).path for u in urls}
+    if len(paths) > 1:
+        raise ConfigError(
+            "gateway.public_url: every URL must have the same path, since the gateway serves under one;"
+            f" these have {', '.join(repr(p or '/') for p in sorted(paths))}"
+        )
+    seen: dict[str, str] = {}
+    for url in urls:
+        # The scheme a browser used is known only by the address it typed: one URL each.
+        parts = urlsplit(url)
+        authority = f"{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+        if authority in seen:
+            raise ConfigError(f"gateway.public_url: {seen[authority]} and {url} name the same host and port")
+        seen[authority] = url
+    return urls
+
+
 def _network(value: str, where: str) -> str:
     """An address (\"127.0.0.1\") or network (\"10.0.0.0/8\"), normalized."""
     try:
@@ -281,12 +311,11 @@ def _efforts(efforts: dict, where: str) -> dict:
 
 def parse(data: dict) -> Config:
     gw = _table(data, "gateway")
-    public_url = _str(gw, "public_url", "gateway", "")
-    if public_url:
-        public_url = _public_url(public_url)
+    public_urls = _public_urls(gw.get("public_url", ""))
     gateway = GatewayConfig(
         listen=Listen.parse(_str(gw, "listen", "gateway", "0.0.0.0:8080"), "gateway.listen"),
-        public_url=public_url,
+        public_url=public_urls[0] if public_urls else "",
+        public_urls=public_urls,
         session_max_age_days=_int(gw, "session_max_age_days", "gateway", 30),
         group=_str(gw, "group", "gateway", "mu-dsh"),
         trusted_proxies=tuple(_network(n, "gateway.trusted_proxies") for n in _str_list(gw, "trusted_proxies", "gateway", [])),

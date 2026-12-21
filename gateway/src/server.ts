@@ -144,7 +144,7 @@ export class Gateway {
     }
     if (path === '/logout') {
       req.resume()
-      return redirect(res, 303, this.at('/login'), { 'set-cookie': this.sessions.clear() })
+      return redirect(res, 303, this.at('/login'), { 'set-cookie': this.sessions.clear(req) })
     }
     const m = USER_PATH.exec(path)
     if (m) return this.proxyUser(req, res, m[1], m[2], url)
@@ -180,7 +180,7 @@ export class Gateway {
       return send(res, 401, loginPage(this.base, { error: 'Wrong user name or password.', username, next: next ?? undefined }))
     }
     this.log.info(`gateway: ${username} signed in from ${client}`)
-    redirect(res, 303, this.at(safeNext(next, username)), { 'set-cookie': this.sessions.issue(username) })
+    redirect(res, 303, this.at(safeNext(next, username)), { 'set-cookie': this.sessions.issue(username, req) })
   }
 
   private async changePassword(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -282,7 +282,7 @@ export class Gateway {
     if (cookie === undefined) delete headers.cookie
     else headers.cookie = cookie
     headers['x-forwarded-for'] = this.clients.of(req)
-    headers['x-forwarded-proto'] = this.sessions.secure ? 'https' : 'http'
+    headers['x-forwarded-proto'] = this.sessions.secure(req) ? 'https' : 'http'
     return { port: record.port, path: rest + url.search, prefix, headers }
   }
 }

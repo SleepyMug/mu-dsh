@@ -58,7 +58,7 @@ def cmd_check_config(s: Services, args) -> int:
     cfg = s.config_file.load()
     node_version = check_node(cfg.runtime.node)
     check_npm(cfg.runtime.npm)
-    reach = cfg.gateway.public_url or "any of this host's addresses"
+    reach = ", ".join(cfg.gateway.public_urls) or "any of this host's addresses"
     print(f"{s.config_file.path}: OK (reached at {reach}, dsh {cfg.dsh.version})")
     if cfg.llm:
         print(f"  [llm] {cfg.llm.provider_id}: {len(cfg.llm.models)} model(s) at {cfg.llm.base_url}")
@@ -84,6 +84,8 @@ def cmd_codex(s: Services, args) -> int:
 
 def _where(cfg, user) -> None:
     print(f"  dsh port {user.port}; signs in at {cfg.gateway.public_url}/u/{user.name}/")
+    for other in cfg.gateway.public_urls[1:]:
+        print(f"  or at {other}/u/{user.name}/")
     if not cfg.gateway.public_url:
         print("  (no public_url set: users open http://<this host>:<gateway port>/)")
 

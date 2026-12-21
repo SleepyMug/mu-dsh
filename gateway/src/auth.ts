@@ -53,6 +53,17 @@ export function stripCookie(header: string | undefined, name: string): string | 
   return kept.length > 0 ? kept.join('; ') : undefined
 }
 
+/** The public URL whose host and port `host` (a Host header) names, default ports as browsers leave them out. */
+export function publicUrlFor(urls: readonly string[], host: string | undefined): string | undefined {
+  if (!host) return undefined
+  const asked = host.toLowerCase()
+  return urls.find((url) => {
+    const { protocol, hostname, port } = new URL(url)
+    const fallback = protocol === 'https:' ? '443' : '80'
+    return asked === `${hostname}:${port || fallback}` || (port === '' && asked === hostname)
+  })
+}
+
 /** Gateway sign-ins, signed with the session secret the control plane publishes. */
 export class Sessions {
   readonly state: StateSource
@@ -65,8 +76,14 @@ export class Sessions {
     return this.state.current.gateway.session_max_age_days * 86400
   }
 
-  get secure(): boolean {
-    return this.state.current.gateway.public_url.startsWith('https:')
+  /**
+   * Whether the browser reached the gateway over HTTPS: the scheme of the public URL
+   * whose host and port it asked for, or else the main one's. Behind a proxy the
+   * connection itself is plain HTTP either way, so only the address it used tells.
+   */
+  secure(req: IncomingMessage): boolean {
+    const gateway = this.state.current.gateway
+    return (publicUrlFor(gateway.public_urls ?? [], req.headers.host) ?? gateway.public_url).startsWith('https:')
   }
 
   /** The cookie's Path: the gateway's base path, so a proxy's other sites never see it. */
@@ -81,14 +98,14 @@ export class Sessions {
     return user !== undefined && state.users[user]?.enabled ? user : undefined
   }
 
-  /** A Set-Cookie header signing `user` in. */
-  issue(user: string): string {
+  /** A Set-Cookie header signing `user` in, for the browser that sent `req`. */
+  issue(user: string, req: IncomingMessage): string {
     const value = createSession(user, this.state.current.session_secret, this.maxAgeSeconds)
-    return `${SESSION_COOKIE}=${value}; Path=${this.path}; Max-Age=${this.maxAgeSeconds}; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`
+    return `${SESSION_COOKIE}=${value}; Path=${this.path}; Max-Age=${this.maxAgeSeconds}; HttpOnly; SameSite=Lax${this.secure(req) ? '; Secure' : ''}`
   }
 
-  /** A Set-Cookie header signing the browser out. */
-  clear(): string {
-    return `${SESSION_COOKIE}=; Path=${this.path}; Max-Age=0; HttpOnly; SameSite=Lax${this.secure ? '; Secure' : ''}`
+  /** A Set-Cookie header signing the browser that sent `req` out. */
+  clear(req: IncomingMessage): string {
+    return `${SESSION_COOKIE}=; Path=${this.path}; Max-Age=0; HttpOnly; SameSite=Lax${this.secure(req) ? '; Secure' : ''}`
   }
 }

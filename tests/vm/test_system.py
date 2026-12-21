@@ -1063,6 +1063,32 @@ class SystemTest(unittest.TestCase):
             self.sh("systemctl stop nginx caddy; rm -f /etc/nginx/conf.d/mu-dsh.conf")
             self.reconfigure(config, "http://127.0.0.1:8080/healthz")
 
+    def test_17b_several_public_urls(self):
+        """public_url as a list: each one's host works, dsh included; others dsh still refuses."""
+        config = self.sh("cat /etc/opt/mu-dsh/config.toml").stdout
+        public = f"http://{PUBLIC_HOST}:{self.vm.http_port}"
+        several = config.replace(f'public_url = "{public}"', f'public_url = ["{public}", "http://alt.test:{self.vm.http_port}"]')
+        self.assertNotEqual(several, config)
+        try:
+            self.reconfigure(several, "http://127.0.0.1:8080/healthz")
+            argv = self.sh(f"tr '\\0' ' ' < /proc/{self.dsh_pid(20000)}/cmdline").stdout
+            self.assertIn(f"--public-url {public}/u/alice/", argv)
+            self.assertIn("--trusted-host gw.test --trusted-host alt.test", argv)
+            for host in (PUBLIC_HOST, "alt.test"):
+                b = Browser(self.vm.http_port, host)
+                self.assertEqual(b.login("alice", PASSWORDS["alice"]).status, 303)
+                chain = wait_until(lambda: (c := b.follow("/u/alice/"))[-1].status != 503 and c, timeout=10, interval=0.25,
+                                   what=f"alice's workspace at {host}")
+                self.assertEqual(chain[-1].status, 200, (host, [(r.status, r.header("location")) for r in chain]))
+                self.assertIn(" 101 ", b.websocket_status("/u/alice/api/remote.mux") + " ", host)
+            # A name not listed reaches the gateway, but dsh refuses it.
+            other = Browser(self.vm.http_port, "other.test")
+            self.assertEqual(other.login("alice", PASSWORDS["alice"]).status, 303)
+            other.follow("/u/alice/")
+            self.assertIn(" 403 ", other.websocket_status("/u/alice/api/remote.mux") + " ")
+        finally:
+            self.reconfigure(config, "http://127.0.0.1:8080/healthz")
+
     def reconfigure(self, config: str, health: str) -> None:
         """Apply a config with other gateway settings; wait for the gateway, and for alice's dsh
         to restart if its public URL changed."""

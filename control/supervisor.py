@@ -76,9 +76,11 @@ class SpecBuilder:
         ~/.env the user keeps for their own projects is not read either."""
         recovery = mode == RECOVERY
         # dsh refuses requests whose Host is not loopback or a trusted host, so it must
-        # trust what browsers type: the public URL's host, or else any of our own names.
+        # trust what browsers type: the public URLs' hosts, or else any of our own names.
+        # It advertises one address, the main public URL's.
         if cfg.gateway.public_url:
-            reach = ["--public-url", f"{cfg.gateway.public_url}/u/{user.name}/", "--trusted-host", cfg.public_host]
+            reach = ["--public-url", f"{cfg.gateway.public_url}/u/{user.name}/"]
+            reach += [arg for host in cfg.public_hosts for arg in ("--trusted-host", host)]
         else:
             reach = [arg for host in self.hostnames.authorities() for arg in ("--trusted-host", host)]
         dsh = (node, str(self.installer.entry_script(cfg.dsh.version)))

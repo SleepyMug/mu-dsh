@@ -20,6 +20,10 @@ listen = "0.0.0.0:8080"
 # proxy forwards that path unchanged, and keeps the Host header (README,
 # "Behind a reverse proxy"). An https:// URL makes the sign-in cookie Secure.
 # public_url = "http://gw.example.internal:8080"
+# Or several, when users reach it by more than one name (each must have the
+# same path; the first is the one dsh advertises). Each is HTTPS or not by
+# its own scheme, so an https:// proxy and an http:// ssh tunnel can coexist:
+# public_url = ["https://example.com/dsh", "http://gw.example.internal:8080/dsh"]
 # Optional: reverse proxies, by address or network, whose X-Forwarded-For
 # names the user's address (for logs, and for dsh). Others' is ignored.
 # trusted_proxies = ["127.0.0.1"]
