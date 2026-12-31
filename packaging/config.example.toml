@@ -39,7 +39,7 @@ listen = "127.0.0.1:8401"
 [dsh]
 # Pinned @deepseek-ai/dsh version; mu-dsh installs it on start. Changing it
 # and restarting (systemctl restart mu-dsh) upgrades every user.
-version = "0.2.1-rc.5"
+version = "0.4.0-rc.2"
 # Optional npm registry mirror for the dsh install.
 npm_registry = ""
 # Each managed user gets the next free loopback port from here.
@@ -47,9 +47,9 @@ port_base = 20000
 # Extra arguments appended to every `dsh --profile web` command line.
 extra_args = []
 # Packages whose npm install scripts may run (npm >= 11.20 skips the rest).
-# The default covers dsh 0.2.1-rc.5; if `journalctl -u mu-dsh` shows npm
+# The default covers dsh 0.4.0-rc.2; if `journalctl -u mu-dsh` shows npm
 # naming other packages after an upgrade, list them all here.
-# allow_install_scripts = ["@deepseek-ai/dsh-subprocess-local", "koffi", "node-pty", "protobufjs", "@google/genai"]
+# allow_install_scripts = ["@deepseek-ai/dsh-subprocess-local", "koffi", "node-pty", "protobufjs"]
 
 # Environment for every user's dsh, e.g. an outbound proxy. Optional.
 # Variables dsh accepts in ~/.dsh/.env (proxies, ordinary variables) go there,

@@ -976,7 +976,8 @@ class SystemTest(unittest.TestCase):
         self.workspace(b, "restart")
         self.wait_state(lambda s: s["users"]["alice"]["up"] and s["users"]["alice"]["token"] != old_token, "alice restarted")
         self.assertNotEqual(self.dsh_pid(20000), old_pid)
-        self.assertEqual(b.get("/u/alice/").status, 200, "the browser stays signed in to dsh")
+        # The browser stays signed in to dsh (once the gateway's poll has seen the restart).
+        wait_until(lambda: b.get("/u/alice/").status == 200, timeout=10, interval=0.5, what="alice's dsh through the gateway")
 
         patch = "/home/alice/.dsh/profiles/web/cordis.patch.yml"
         self.sh(f"runuser -u alice -- tee {patch} >/dev/null", input=OVERRIDE_DEFAULT_MODEL)

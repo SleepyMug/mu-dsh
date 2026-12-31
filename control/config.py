@@ -153,9 +153,9 @@ class Config:
         return list(dict.fromkeys(urlsplit(u).hostname or "" for u in self.gateway.public_urls))
 
 
-# Packages whose npm install scripts dsh needs (as of dsh 0.2.1-rc.5); npm >= 11.20
+# Packages whose npm install scripts dsh needs (as of dsh 0.4.0-rc.2); npm >= 11.20
 # skips dependency install scripts that are not allowed by name.
-DEFAULT_ALLOW_SCRIPTS = ["@deepseek-ai/dsh-subprocess-local", "koffi", "node-pty", "protobufjs", "@google/genai"]
+DEFAULT_ALLOW_SCRIPTS = ["@deepseek-ai/dsh-subprocess-local", "koffi", "node-pty", "protobufjs"]
 
 _MODEL_KEYS = {
     "id": "id",

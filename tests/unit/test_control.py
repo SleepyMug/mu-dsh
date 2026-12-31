@@ -50,7 +50,7 @@ CONFIG = textwrap.dedent(
     npm = "/opt/node/bin/npm"
 
     [dsh]
-    version = "0.2.1-rc.5"
+    version = "0.4.0-rc.2"
 
     [dsh.env]
     HTTPS_PROXY = "http://proxy.example:3128"

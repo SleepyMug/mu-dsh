@@ -35,7 +35,7 @@ NODE_VERSION = "v26.13.0"
 NODE_TARBALL = f"node-{NODE_VERSION}-linux-x64.tar.xz"
 NODE_URL = f"https://nodejs.org/dist/{NODE_VERSION}/"
 # dsh version the system tests pin (and the base image pre-caches).
-DSH_VERSION = "0.2.1-rc.5"
+DSH_VERSION = "0.4.0-rc.2"
 
 BASE_DISK = CACHE / "base.qcow2"
 BASE_STAMP = CACHE / "base.stamp"
