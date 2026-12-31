@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import vmlib  # noqa: E402
+from fake_llm import FAKE_PNG  # noqa: E402
 
 PUBLIC_HOST = "gw.test"
 PASSWORDS = {"alice": "alice-pass-1", "bob": "bob-pass-1"}
@@ -715,6 +716,82 @@ class SystemTest(unittest.TestCase):
         refused = self.sh("mu-dsh skill add company-kb /root/kb --description x", check=False)
         self.assertIn("leaves the skill directory; only an absolute link may point outside it", refused.stderr)
         self.sh("mu-dsh skill remove company-kb && rm -rf /root/kb /srv/tools")
+
+    def test_11d_image_generation(self):
+        """With a ChatGPT sign-in and nothing configured, the relay draws images and every
+        user's dsh lists the generate-image skill, which an agent runs as its user."""
+        skill = "/var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults/skills/generate-image"
+        key = self.gateway_state()["users"]["alice"]["llm_key"]
+
+        def draw(body: dict) -> tuple[str, str]:
+            out = self.sh(f"curl -s -w '\\n%{{http_code}}' -H 'Authorization: Bearer {key}' -H 'content-type: application/json' "
+                          "-d @- http://127.0.0.1:8401/codex/v1/images/generations", input=json.dumps(body), check=False).stdout
+            answer, _, status = out.rpartition("\n")
+            return status, answer
+
+        # Signed out (test_11b signed out): the relay knows which model would draw, the cheapest
+        # in the installed dsh's Codex catalog, but there is no skill and drawing needs a sign-in.
+        package = f"/var/opt/mu-dsh/dsh/versions/{vmlib.DSH_VERSION}/lib/node_modules/@deepseek-ai/dsh"
+        catalog = json.loads(self.sh(
+            "python3 -I -c 'import json, sys; sys.path.insert(0, \"/opt/mu-dsh\"); from pathlib import Path; "
+            "from control.codexcatalog import CodexCatalog; "
+            f"print(json.dumps(CodexCatalog().read(Path(\"{package}\"), \"/opt/node/bin/node\")))'"
+        ).stdout)
+        cheapest = min((m for m in catalog if m["cost"] is not None), key=lambda m: m["cost"])["id"]
+        self.assertEqual(self.gateway_state()["relay"]["codex"]["image_model"], cheapest)
+        self.sh(f"test ! -e {skill}")
+        self.assertEqual(draw({"prompt": "a fox"})[0], "503")
+        self.assertIn("image generation: off", self.sh("mu-dsh codex status", check=False).stdout)
+
+        # Signing in is all it takes: the daemon notices, lists the skill, and restarts every dsh once.
+        before = self.gateway_state()["users"]["alice"]["token"]
+        credential = {"type": "oauth", "access": "e30.e30.sig", "refresh": "rt-img", "expires": int(time.time() * 1000) + 864_000_000,
+                      "accountId": "acct-vm"}
+        self.sh("runuser -u mu-dsh -- sh -c 'umask 077 && cat > /var/opt/mu-dsh/gateway/codex.json'", input=json.dumps(credential))
+        wait_until(lambda: self.sh(f"test -f {skill}/SKILL.md", check=False).returncode == 0, timeout=30, what="the generate-image skill")
+        self.wait_state(lambda s: s["users"]["alice"]["up"] and s["users"]["alice"]["token"] != before, "alice's dsh restarted")
+        self.assertIn("image generation: on", self.sh("mu-dsh codex status").stdout)
+        self.assertIn("MUDSH_RELAY_URL=http://127.0.0.1:8401\n", self.sh("cat /home/alice/.dsh/.env").stdout)
+        self.assertIn('/opt/node/bin/node "<base directory>/generate-image.mjs"', self.sh(f"cat {skill}/SKILL.md").stdout)
+
+        # The model (the fake, scripted) loads the skill and runs its script, which reads alice's
+        # relay key from her ~/.dsh/.env; the relay has the image model call the image tool.
+        turns = [
+            {"tool": "skill", "arguments": {"name": "generate-image"}},
+            {"tool": "bash", "arguments": {
+                "command": f"/opt/node/bin/node {skill}/generate-image.mjs 'a red fox in snow' -o /home/alice/fox.png --size 1536x1024",
+                "description": "Generate the image"}},
+            {"text": "done"},
+        ]
+        requests = [r for r in self.headless_as("alice", turns) if r["path"] == "/v1/chat/completions"]
+        self.assertIn("- `generate-image`: Make or edit a raster image", self.skill_catalog(requests[0]))
+        results = [m["content"] if isinstance(m["content"], str) else json.dumps(m["content"])
+                   for m in requests[-1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(results), 2, results)
+        self.assertIn(f"Base directory for this skill: {skill}", results[0])
+        self.assertIn("/home/alice/fox.png", results[1])
+        self.assertIn("revised prompt: FAKE_REVISED_PROMPT", results[1])
+        self.assertEqual(self.sh("stat -c %U /home/alice/fox.png").stdout.strip(), "alice")
+        self.assertEqual(self.sh("base64 -w0 /home/alice/fox.png").stdout, FAKE_PNG)
+        [drawn] = [r for r in self.fake_llm_requests() if r["path"] == "/backend-api/codex/responses"]
+        self.assertEqual((drawn["model"], drawn["account"], drawn["store"]), (cheapest, "acct-vm", False))
+        self.assertEqual(drawn["tools"], [{"type": "image_generation", "size": "1536x1024", "output_format": "png"}])
+        self.assertEqual(drawn["tool_choice"], {"type": "image_generation"})
+        self.assertEqual(drawn["input"], [{"role": "user", "content": [{"type": "input_text", "text": "a red fox in snow"}]}])
+        log = self.sh("journalctl --no-pager -u mu-dsh-gateway | grep 'relay: user=alice POST /codex/v1/images/generations -> codex 200'", check=False)
+        self.assertTrue(log.stdout, "relay did not log alice's image request")
+        self.assertEqual(draw({"prompt": "a fox", "n": 2})[0], "400")
+
+        # Signing out takes the skill away again; the script says who can fix it.
+        before = self.gateway_state()["users"]["alice"]["token"]
+        self.assertIn("image generation is off", self.sh("mu-dsh codex logout").stdout)
+        wait_until(lambda: self.sh(f"test ! -e {skill}", check=False).returncode == 0, timeout=30, what="the skill gone")
+        self.wait_state(lambda s: s["users"]["alice"]["up"] and s["users"]["alice"]["token"] != before, "alice's dsh restarted")
+        self.sh("cp -r /opt/mu-dsh/skills/generate-image /tmp/gi && chmod -R a+rX /tmp/gi")
+        refused = self.sh("runuser -l alice -c '/opt/node/bin/node /tmp/gi/generate-image.mjs \"a fox\" -o /tmp/no.png'", check=False)
+        self.sh("rm -rf /tmp/gi /home/alice/fox.png")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("sudo mu-dsh codex login", refused.stderr)
 
     def headless_as(self, user: str, turns: list[dict] | None = None) -> list[dict]:
         """Run `dsh headless` as the user with the fake model playing ``turns``; the

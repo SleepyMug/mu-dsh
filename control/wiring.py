@@ -77,7 +77,9 @@ def build_daemon(services: Services) -> Daemon:
         users=services.users,
         accounts=services.accounts,
         installer=services.installer,
-        site_layers=SiteLayers(services.paths.dsh_root, services.paths.plugins_source, services.paths.skills_dir),
+        site_layers=SiteLayers(
+            services.paths.dsh_root, services.paths.plugins_source, services.paths.skills_dir, services.paths.builtin_skills
+        ),
         codex_catalog=CodexCatalog(),
         codex_credentials=str(services.paths.codex_credentials),
         specs=SpecBuilder(services.installer, HostNames()),

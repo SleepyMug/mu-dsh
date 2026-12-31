@@ -28,5 +28,6 @@ const models = Object.values(OPENAI_CODEX_MODELS ?? {}).map((m) => ({
   contextWindow: m.contextWindow,
   maxTokens: m.maxTokens,
   input: m.input,
+  cost: m.cost?.input ?? null,
 }))
 process.stdout.write(JSON.stringify({ piAi: pkg.version, models }) + '\n')

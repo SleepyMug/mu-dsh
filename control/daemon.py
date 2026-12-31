@@ -8,17 +8,24 @@ out here on the main loop.
 
 A user's recovery mode is kept in memory only: it lasts until they leave it,
 and a service restart starts everyone normally.
+
+Image generation needs no configuration: whenever mu-dsh is signed in to
+ChatGPT, the relay draws images with the cheapest Codex model of the installed
+dsh's catalog (or of ``[codex]``'s), and every user's dsh lists the
+``generate-image`` skill. The daemon watches for the sign-in to appear or go
+(``mu-dsh codex login`` / ``logout``) and reloads when it does.
 """
 
 from __future__ import annotations
 
 import logging
 import signal
+from pathlib import Path
 
 from control import state
 from control.accounts import AccountError, Accounts
 from control.changes import Changes
-from control.codexcatalog import CodexCatalog, CodexCatalogError
+from control.codexcatalog import CodexCatalog, CodexCatalogError, image_model
 from control.config import Config, ConfigError, ConfigFile
 from control.controlserver import ControlServer
 from control.dshinstall import DshInstaller, InstallError, check_node
@@ -30,6 +37,8 @@ from control.users import User, UserStore
 from control.workspace import NORMAL, RECOVER, RECOVERY, RESET, Request, WorkspaceRequests
 
 log = logging.getLogger("mu-dsh")
+
+IMAGE_SKILL = "generate-image"
 
 
 class Daemon:
@@ -74,6 +83,8 @@ class Daemon:
         self.current_users: dict[str, User] = {}
         self.modes: dict[str, str] = {}  # users not in NORMAL mode
         self.secret = ""
+        self.image_model: str | None = None
+        self.signed_in = False
         self.reload_requested = False
         self.stop_requested = False
 
@@ -88,6 +99,10 @@ class Daemon:
         self.pid_file.write()
         try:
             while not self.stop_requested:
+                if self._signed_in() != self.signed_in:
+                    self.signed_in = not self.signed_in  # once, even if the reload fails
+                    log.info("the ChatGPT sign-in %s; reloading", "appeared" if self.signed_in else "is gone")
+                    self.reload_requested = True
                 if self.reload_requested:
                     self.reload_requested = False
                     try:
@@ -118,10 +133,12 @@ class Daemon:
             raise InstallError(f"dsh {cfg.dsh.version} is not installed; run `mu-dsh install-dsh`")
         self.installer.write_launcher(cfg.dsh.version, node)
         users = self.users.load()
-        codex_models = (
-            self.codex_catalog.models(cfg.codex, self.installer.package_dir(cfg.dsh.version), node) if cfg.codex else []
-        )
-        layers = self.site_layers.write(cfg, codex_models)
+        package = self.installer.package_dir(cfg.dsh.version)
+        codex_models = self.codex_catalog.models(cfg.codex, package, node) if cfg.codex else []
+        signed_in = self._signed_in()
+        drawer = self._image_model(cfg, codex_models, package, node)
+        layers = self.site_layers.write(cfg, codex_models, [IMAGE_SKILL] if signed_in and drawer else [])
+        self.signed_in, self.image_model = signed_in, drawer
         self.modes = {name: mode for name, mode in self.modes.items() if name in users and users[name].enabled}
         desired = self._desired_specs(cfg, users, node, layers)
         self.cfg, self.current_users, self.node, self.layers = cfg, users, node, layers
@@ -157,8 +174,26 @@ class Daemon:
             str(self.control_server.path),
             self.supervisor.snapshot(),
             self.codex_credentials,
+            self.image_model,
         )
         self.state_file.write(payload, self.cfg.gateway.group)
+
+    def _signed_in(self) -> bool:
+        # Only a stat: root opens nothing in the gateway's own directory (codexauth.py).
+        return bool(self.codex_credentials) and Path(self.codex_credentials).exists()
+
+    def _image_model(self, cfg: Config, codex_models: list[dict], package: Path, node: str) -> str | None:
+        """The Codex model the relay draws images with: the cheapest of [codex]'s
+        models, or of the whole catalog without [codex]."""
+        try:
+            catalog = self.codex_catalog.read(package, node)
+        except CodexCatalogError as e:
+            if cfg.codex:
+                raise
+            log.warning("no image generation: %s", e)
+            return None
+        route = [m["id"] for m in codex_models] if cfg.codex else [m["id"] for m in catalog]
+        return image_model(route, catalog)
 
     def _desired_specs(self, cfg: Config, users: dict[str, User], node: str, layers: Layers) -> dict[str, Spec]:
         desired: dict[str, Spec] = {}

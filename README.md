@@ -7,7 +7,8 @@ serves an existing one), runs one `dsh web` per user (as that user, in a
 in with a password of mu-dsh's own; accounts it creates have none.
 Every user's dsh is pre-configured to reach one shared OpenAI-compatible
 inference service through a relay that holds the real API key, and optionally
-OpenAI's Codex models through one ChatGPT sign-in the relay holds for everyone.
+OpenAI's Codex models and image generation through one ChatGPT sign-in the
+relay holds for everyone.
 
 Intended for a trusted on-premises network: the gateway accepts passwords
 over plain HTTP, and other shell users on the host are not treated as adversaries.
@@ -20,6 +21,7 @@ over plain HTTP, and other shell users on the host are not treated as adversarie
  relay 127.0.0.1:8401 ◄──────────────────┘  per-user key
    ├─ /v1/*                ──► upstream LLM (real key)
    ├─ /codex/v1/responses  ──► Codex backend (shared ChatGPT sign-in; optional)
+   ├─ /codex/v1/images/generations ──► Codex backend's image tool (same sign-in)
    └─ /deepseek/v1/tools/{search,fetch} ──► DeepSeek Search API (site key; optional)
 ```
 
@@ -59,10 +61,11 @@ Where sudo's `secure_path` leaves that out (RHEL and Fedora), use
    At least one of the two is required; with `[codex]` alone, `codex.default_model` is everyone's default.
 2. `sudo systemctl reload mu-dsh`
 
-**Shared ChatGPT (Codex) models** (optional; see "Shared ChatGPT sign-in")
-1. Add a `[codex]` table to `config.toml` (an empty one will do) and `sudo systemctl reload mu-dsh`.
+**Shared ChatGPT (Codex) models and image generation** (optional; see "Shared ChatGPT sign-in")
+1. For the Codex models: add a `[codex]` table to `config.toml` (an empty one will do) and `sudo systemctl reload mu-dsh`.
 2. `sudo mu-dsh codex login`: open the page it names, sign in to the ChatGPT account, enter the code.
-- Check: `sudo mu-dsh codex status`; forget it: `sudo mu-dsh codex logout`.
+   Image generation needs only this step: every user's dsh then lists the `generate-image` skill.
+- Check: `sudo mu-dsh codex status`; forget it: `sudo mu-dsh codex logout` (image generation goes with it).
 
 **Proxy and other environment variables for users' dsh**
 1. Set them under `[dsh.env]` in `config.toml` (e.g. `HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`).
@@ -169,7 +172,7 @@ can override and a thin layer of policy they cannot. dsh composes, lowest first:
 | Layer | Written by | Contents |
 |---|---|---|
 | dsh's own bundles (`dsh-base`, `dsh-web-app`, …) | dsh | shipped defaults |
-| `mu-dsh-defaults` bundle (`/var/opt/mu-dsh/dsh/node_modules/`) | mu-dsh, shared, root-owned | the relay as the model provider (and as the Codex provider, with `[codex]`), the default model, mu-dsh's plugins |
+| `mu-dsh-defaults` bundle (`/var/opt/mu-dsh/dsh/node_modules/`) | mu-dsh, shared, root-owned | the relay as the model provider (and as the Codex provider, with `[codex]`), the default model, mu-dsh's plugins, the site skills, and `generate-image` while signed in to ChatGPT |
 | `~/.dsh/profiles/<profile>/cordis.patch.yml` | the user, dsh's settings UI | anything, including other models or providers |
 | `~/.dsh/cordis.patch.yml` (home-level) | mu-dsh, rewritten each start | policy: telemetry off; DeepSeek's model-turn web search off, and its Search API too unless `[deepseek]` is set |
 
@@ -356,6 +359,38 @@ sign-in is missing, revoked, or over its usage limit, and the relay refuses
 Users share the account's usage limits, and OpenAI sees one account. Whether
 that use of the subscription is allowed is between you and OpenAI.
 
+### Image generation
+
+Whenever mu-dsh is signed in to ChatGPT, with or without `[codex]`, users'
+agents can make and edit images on the subscription, the way Codex itself
+does; there is nothing to configure.
+
+* **The relay** (`gateway/src/images.ts`) serves
+  `POST /codex/v1/images/generations` in the OpenAI Images API's shape
+  (`prompt`, `size`, `quality`, `background`, `output_format`; one image,
+  returned as `b64_json`), plus `images`, a list of `data:` URLs to edit or
+  match. The backend takes `size` and `quality` but goes by the prompt: a
+  prompt for a wide banner comes back wide whatever `size` says. The ChatGPT backend has no Images API, but its Responses API runs the
+  built-in `image_generation` tool (gpt-image), so the relay sends a Responses
+  request that makes a Codex chat model call that tool once, and returns the
+  image the stream carries. The model is the cheapest of the installed dsh's
+  Codex catalog by price (of `[codex]`'s models, with `[[codex.models]]`),
+  since all it does is call the tool. Callers use their relay key, as for
+  everything else, and the journal logs each request by user.
+* **The skill** (`skills/generate-image`, copied to `/opt/mu-dsh/skills`): a
+  `SKILL.md` saying when and how to use it, and a dependency-free script,
+  `generate-image.mjs PROMPT -o FILE [--size] [--quality] [--transparent]
+  [--image FILE]...`, which reads the user's relay key and the relay's address
+  (`MUDSH_LLM_KEY`, `MUDSH_RELAY_URL`) from the mu-dsh block of
+  `~/.dsh/.env`. While there is a sign-in, the daemon copies it into the
+  defaults bundle (`mu-dsh-defaults/skills/`) and lists it through a skill
+  provider of its own; the daemon notices `mu-dsh codex login` and `logout`
+  within a second and reloads, which restarts every user's dsh once. A user's
+  own skill named `generate-image` takes its place.
+* **Limits.** Every image counts against the one account's limits, shared by
+  all users and with the Codex models' chat; there are no per-user quotas.
+  Turning it off means signing out.
+
 ### Web search through DeepSeek
 
 With a `[deepseek]` table, dsh's `web_search` tool works for every user through
@@ -502,12 +537,12 @@ also deletes `/etc/opt/mu-dsh`, `/var/opt/mu-dsh`, the accounts mu-dsh created, 
 | Path | Contents |
 |---|---|
 | `/opt/mu-dsh/bin/mu-dsh` | the command (a launcher for `python3` from `PATH`); `/usr/local/sbin/mu-dsh` links to it |
-| `/opt/mu-dsh/{control,gateway,plugins}` | code; `plugins/<dir>` holds each plugin's `package.json` and `lib/` |
+| `/opt/mu-dsh/{control,gateway,plugins,skills}` | code; `plugins/<dir>` holds each plugin's `package.json` and `lib/`; `skills/` the skills mu-dsh ships |
 | `/etc/opt/mu-dsh/config.toml` | configuration (0600; holds the upstream key) |
 | `/var/opt/mu-dsh/state/` | 0700: `users.json` (managed users, ports, relay keys, web password hashes), `session-secret` |
 | `/var/opt/mu-dsh/dsh/versions/<v>`, `current` | pinned dsh installs (current + previous kept) |
 | `/var/opt/mu-dsh/dsh/bin/dsh` | runs the current dsh on the configured node, for shells |
-| `/var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults` | generated defaults bundle (provider, default model) |
+| `/var/opt/mu-dsh/dsh/node_modules/mu-dsh-defaults` | generated defaults bundle (provider, default model; `skills/` the shipped skills that apply) |
 | `/var/opt/mu-dsh/dsh/node_modules/<plugin>` | each plugin, by package name, copied from `/opt/mu-dsh/plugins` |
 | `/var/opt/mu-dsh/cache/npm/` | npm's cache for dsh installs |
 | `/var/opt/mu-dsh/gateway/codex.json` | the shared ChatGPT sign-in (0600, owned by `mu-dsh`; the relay refreshes it) |
@@ -537,7 +572,7 @@ mu-dsh user list [--names] [--created | --added]
 mu-dsh skill add NAME DIR [--description TEXT]  # copy DIR in as a site skill (again: replace it)
 mu-dsh skill list
 mu-dsh skill remove NAME
-mu-dsh codex login                      # sign in to the ChatGPT account [codex] shares (runs as mu-dsh)
+mu-dsh codex login                      # sign in to the ChatGPT account [codex] and image generation share (runs as mu-dsh)
 mu-dsh codex status                     # whose sign-in it is, and until when its token is good
 mu-dsh codex logout
 mu-dsh check-config

@@ -77,8 +77,14 @@ def cmd_codex(s: Services, args) -> int:
         print(f"[codex] in {s.config_file.path}: {'set' if cfg.codex else 'not set; users see no Codex models'}")
     check_node(cfg.runtime.node)
     status = s.codex.run(args.codex_command, cfg.runtime.node)
-    if args.codex_command == "login" and status == 0 and not cfg.codex:
-        print(f"  add a [codex] table to {s.config_file.path} and reload to offer its models to users")
+    if args.codex_command == "login" and status == 0:
+        print("  image generation is on: every user's dsh lists the generate-image skill (their dsh restarts once)")
+        if not cfg.codex:
+            print(f"  add a [codex] table to {s.config_file.path} and reload to offer its models to users too")
+    elif args.codex_command == "logout" and status == 0:
+        print("  image generation is off: the generate-image skill goes (every user's dsh restarts once)")
+    elif args.codex_command == "status":
+        print(f"image generation: {'on' if s.codex.signed_in() else 'off until `mu-dsh codex login`'}")
     return status
 
 

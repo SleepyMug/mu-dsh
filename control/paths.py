@@ -26,6 +26,7 @@ class Paths:
     gateway_state_dir: Path  # the gateway's own state, writable by it: the shared ChatGPT sign-in
     gateway_src: Path  # the gateway's code, for `mu-dsh codex login`
     skills_dir: Path  # site skills every user's dsh lists (skills.py)
+    builtin_skills: Path  # the skills mu-dsh ships, which install.sh copies from skills/ (sitelayers.py)
     service_user: str  # the account the gateway runs as (install.sh's SVC_USER)
 
     @property
@@ -69,5 +70,6 @@ class Paths:
             gateway_state_dir=Path(env.get("MU_DSH_GATEWAY_STATE_DIR", "/var/opt/mu-dsh/gateway")),
             gateway_src=Path(env.get("MU_DSH_GATEWAY_SRC", "/opt/mu-dsh/gateway/src")),
             skills_dir=Path(env.get("MU_DSH_SKILLS_DIR", "/var/opt/mu-dsh/skills")),
+            builtin_skills=Path(env.get("MU_DSH_BUILTIN_SKILLS_DIR", "/opt/mu-dsh/skills")),
             service_user=env.get("MU_DSH_SERVICE_USER", "mu-dsh"),
         )

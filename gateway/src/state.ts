@@ -43,8 +43,11 @@ export interface GatewayState {
     api_key: string
     /** DeepSeek's Search and Fetch APIs and the site's key, when [deepseek] is configured. */
     deepseek?: { upstream: string; api_key: string } | null
-    /** The shared ChatGPT sign-in, when configured (see codex.ts). */
-    codex?: { upstream: string; credentials: string } | null
+    /**
+     * The shared ChatGPT sign-in (see codex.ts): `responses` when [codex] offers its
+     * models to users' dsh, `image_model` the Codex model that draws images (images.ts).
+     */
+    codex?: { upstream: string; credentials: string; responses?: boolean; image_model?: string | null } | null
   }
   users: Record<string, UserState>
 }

@@ -3,14 +3,17 @@
 * the ``mu-dsh-defaults`` bundle: the model providers (the ``[llm]`` service
   and, when configured, the shared ChatGPT sign-in) and default model, and
   mu-dsh's dsh plugins (the source tree's ``plugins/``, such as
-  ``mu-dsh-files``), and the site skills (skills.py). Bundles sit below the
+  ``mu-dsh-files``), the site skills (skills.py), and the skills mu-dsh
+  ships (the source tree's ``skills/``) that apply, such as
+  ``generate-image`` while there is a ChatGPT sign-in. Bundles sit below the
   user's profile patch, so a user may change these in dsh's settings like any
   shipped default, or turn a plugin off.
 * the home-level patch ``~/.dsh/cordis.patch.yml``: telemetry and web search
   off. dsh applies it over every profile and refuses settings edits it
   would override.
-* a marked block at the top of ``~/.dsh/.env``: the user's relay key and the
-  ``[dsh.env]`` variables dsh accepts there; lines below it override them.
+* a marked block at the top of ``~/.dsh/.env``: the user's relay key, the
+  relay's address, and the ``[dsh.env]`` variables dsh accepts there; lines
+  below it override them.
 """
 
 from __future__ import annotations
@@ -33,7 +36,9 @@ RECOVERY_PROFILE = "mu-dsh-recovery"
 ENV_BEGIN = "# >>> mu-dsh managed >>>"
 ENV_END = "# <<< mu-dsh managed <<<"
 LLM_KEY_ENV = "MUDSH_LLM_KEY"
+RELAY_URL_ENV = "MUDSH_RELAY_URL"  # for scripts calling the relay themselves, as generate-image does
 SKILLS_ROW = "mu-dsh-skills"
+BUILTIN_SKILLS_ROW = "mu-dsh-builtin-skills"
 
 _PLAIN_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 
@@ -91,10 +96,15 @@ def to_yaml(value: object) -> str:
 
 
 def defaults_entries(
-    config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = (), skills_dir: str | None = None
+    config: Config,
+    plugins: Sequence[str] = (),
+    codex_models: Sequence[dict] = (),
+    skills_dir: str | None = None,
+    builtin_skills_dir: str | None = None,
 ) -> list[dict]:
     """``codex_models``: the ``[codex]`` route's models (codexcatalog.py), when it is configured.
-    ``skills_dir``: the site skills' directory (skills.py)."""
+    ``skills_dir``: the site skills' directory (skills.py). ``builtin_skills_dir``: the
+    directory of the skills mu-dsh itself ships that apply now (sitelayers.py)."""
     providers: dict = {}
     if config.llm:
         llm = config.llm
@@ -143,6 +153,12 @@ def defaults_entries(
             "name": "@deepseek-ai/dsh-skill-filesystem",
             "config": {"providerName": SKILLS_ROW, "includeDefaultRoots": False, "bundledSkillDir": skills_dir},
         }]})
+    if builtin_skills_dir:
+        entries.append({"insert": [{
+            "id": BUILTIN_SKILLS_ROW,
+            "name": "@deepseek-ai/dsh-skill-filesystem",
+            "config": {"providerName": BUILTIN_SKILLS_ROW, "includeDefaultRoots": False, "bundledSkillDir": builtin_skills_dir},
+        }]})
     return entries
 
 
@@ -159,13 +175,17 @@ def policy_entries(config: Config) -> list[dict]:
 
 
 def defaults_text(
-    config: Config, plugins: Sequence[str] = (), codex_models: Sequence[dict] = (), skills_dir: str | None = None
+    config: Config,
+    plugins: Sequence[str] = (),
+    codex_models: Sequence[dict] = (),
+    skills_dir: str | None = None,
+    builtin_skills_dir: str | None = None,
 ) -> str:
     header = (
         "# mu-dsh defaults for every user, from /etc/opt/mu-dsh/config.toml; rewritten on\n"
         "# every reload. A user's own profile patch overrides these rows.\n"
     )
-    return header + to_yaml(defaults_entries(config, plugins, codex_models, skills_dir))
+    return header + to_yaml(defaults_entries(config, plugins, codex_models, skills_dir, builtin_skills_dir))
 
 
 def policy_text(config: Config) -> str:
@@ -197,7 +217,9 @@ def env_line(name: str, value: str) -> str:
     return f"{name}='{value}'"  # single quotes: no expansion; config.py refuses ' in these values
 
 
-def env_block(llm_key: str, file_env: tuple[tuple[str, str], ...] = ()) -> str:
+def env_block(llm_key: str, file_env: tuple[tuple[str, str], ...] = (), relay_url: str = "") -> str:
     lines = [ENV_BEGIN, "# Set by mu-dsh; lines below this block override it.", f"{LLM_KEY_ENV}={llm_key}"]
+    if relay_url:
+        lines.append(f"{RELAY_URL_ENV}={relay_url}")
     lines += [env_line(k, v) for k, v in file_env]
     return "\n".join(lines + [ENV_END]) + "\n"

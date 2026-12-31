@@ -120,6 +120,28 @@ function readJson(req: import('node:http').IncomingMessage): Promise<string> {
   })
 }
 
+/** The backend's stream for an image request; the prompt picks the outcome. */
+function drawImage(res: import('node:http').ServerResponse, prompt: string): void {
+  const event = (data: unknown) => `event: ${(data as { type: string }).type}\ndata: ${JSON.stringify(data)}\n\n`
+  if (prompt === 'reject') {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end('{"detail":"Unsupported parameter: size"}')
+    return
+  }
+  res.writeHead(200) // like the real backend's stream: no content type at all
+  res.write(event({ type: 'response.created', response: { id: 'r2' } }))
+  if (prompt === 'refuse') {
+    res.end(event({ type: 'response.failed', response: { id: 'r2', error: { code: 'moderation_blocked', message: 'blocked by policy' } } }))
+    return
+  }
+  if (prompt !== 'chat') {
+    const item = { type: 'image_generation_call', id: 'ig_1', status: 'completed', revised_prompt: `${prompt}, revised`, size: '1024x1024', quality: 'medium', background: 'opaque', output_format: 'png', result: Buffer.from('PNGDATA').toString('base64') }
+    res.write(event({ type: 'response.output_item.done', output_index: 0, item }))
+  }
+  res.write(event({ type: 'response.output_text.done', text: 'Here is a thought instead.' }))
+  res.end(event({ type: 'response.completed', response: { id: 'r2', status: 'completed', tool_usage: { image_gen: { total_tokens: 611 } } } }))
+}
+
 describe('codex relay', () => {
   const servers: Server[] = []
   const dir = mkdtempSync(join(tmpdir(), 'mu-dsh-codex-'))
@@ -155,7 +177,10 @@ describe('codex relay', () => {
           res.end('{"error":{"message":"token revoked"}}')
           return
         }
-        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const body = JSON.parse(text) as { tools?: { type?: string }[]; input?: { content?: { text?: string }[] }[] }
+        if (body.tools?.[0]?.type === 'image_generation') return drawImage(res, body.input?.[0]?.content?.[0]?.text ?? '')
+        // The real backend may leave the content type out; a request for model "untyped" gets that.
+        res.writeHead(200, (body as { model?: string }).model === 'untyped' ? {} : { 'content-type': 'text/event-stream' })
         res.write('event: response.created\ndata: {"type":"response.created","response":{"id":"r1"}}\n\n')
         res.end('event: response.done\ndata: {"type":"response.done","response":{"id":"r1","status":"completed"}}\n\n')
       })
@@ -188,7 +213,7 @@ describe('codex relay', () => {
         listen_port: 0,
         upstream: 'http://127.0.0.1:1/v1',
         api_key: 'REAL',
-        codex: { upstream: `http://127.0.0.1:${backendPort}/backend-api`, credentials },
+        codex: { upstream: `http://127.0.0.1:${backendPort}/backend-api`, credentials, responses: true, image_model: 'gpt-6-luna' },
       },
       users: { alice: { port: 1, llm_key: 'key-alice', enabled: true, up: true, token: null, error: null, mode: 'normal' } },
     } satisfies GatewayState
@@ -232,6 +257,8 @@ describe('codex relay', () => {
     assert.equal(reply.status, 200)
     assert.match(reply.body, /event: response.completed\ndata: \{"type":"response.completed","response":\{"id":"r1","status":"completed"\}\}/)
     assert.doesNotMatch(reply.body, /response\.done/)
+    const untyped = await call(relayPort, '/codex/v1/responses', { ...request0, model: 'untyped' })
+    assert.match(untyped.body, /event: response.completed\n/, 'an untyped stream is still a stream')
     const [sent] = seen
     assert.equal(sent.path, '/backend-api/codex/responses')
     assert.equal(sent.headers.authorization, `Bearer ${credential.access}`)
@@ -343,6 +370,75 @@ describe('codex relay', () => {
     const off = await call(relayPort, '/deepseek/v1/tools/search', {})
     assert.equal(off.status, 404)
     assert.match(off.body, /no \[deepseek\] web search/)
+  })
+
+  it('draws an image as the Images API would, with the image model', async () => {
+    signIn(Date.now() + 3600_000)
+    const reply = await call(relayPort, '/codex/v1/images/generations', {
+      model: 'gpt-image-2', prompt: 'a fox', size: '1536x1024', background: 'transparent', response_format: 'b64_json',
+      images: ['data:image/png;base64,AAAA'],
+    })
+    assert.equal(reply.status, 200, reply.body)
+    const answer = JSON.parse(reply.body) as Record<string, unknown> & { data: { b64_json: string; revised_prompt: string }[] }
+    assert.equal(Buffer.from(answer.data[0].b64_json, 'base64').toString(), 'PNGDATA')
+    assert.equal(answer.data[0].revised_prompt, 'a fox, revised')
+    assert.equal(answer.output_format, 'png')
+    assert.deepEqual(answer.usage, { total_tokens: 611 })
+    const sent = seen[0]
+    assert.equal(sent.path, '/backend-api/codex/responses')
+    assert.equal(sent.body.model, 'gpt-6-luna') // the request's own model names the image model, which the backend picks
+    assert.deepEqual(sent.body.tools, [{ type: 'image_generation', size: '1536x1024', background: 'transparent' }])
+    assert.deepEqual(sent.body.tool_choice, { type: 'image_generation' })
+    assert.equal(sent.body.stream, true)
+    assert.equal(sent.body.store, false)
+    assert.deepEqual(sent.body.input, [{ role: 'user', content: [
+      { type: 'input_text', text: 'a fox' },
+      { type: 'input_image', image_url: 'data:image/png;base64,AAAA' },
+    ] }])
+    assert.match(lines.at(-1) ?? '', /^relay: user=alice POST \/codex\/v1\/images\/generations -> codex 200/)
+  })
+
+  it('refuses image requests it cannot serve, and says why one failed', async () => {
+    assert.equal((await call(relayPort, '/codex/v1/images/generations', { prompt: 'a fox' })).status, 503) // no sign-in
+    signIn(Date.now() + 3600_000)
+    for (const bad of [{}, { prompt: ' ' }, { prompt: 'a fox', n: 2 }, { prompt: 'a fox', response_format: 'url' },
+      { prompt: 'a fox', size: 1024 }, { prompt: 'a fox', images: ['https://example.com/a.png'] }]) {
+      assert.equal((await call(relayPort, '/codex/v1/images/generations', bad)).status, 400, JSON.stringify(bad))
+    }
+    assert.equal(seen.length, 0)
+    const refused = await call(relayPort, '/codex/v1/images/generations', { prompt: 'refuse' })
+    assert.equal(refused.status, 400)
+    assert.match(refused.body, /blocked by policy/)
+    const rejected = await call(relayPort, '/codex/v1/images/generations', { prompt: 'reject' })
+    assert.equal(rejected.status, 400)
+    assert.match(rejected.body, /refused: Unsupported parameter: size/)
+    const chat = await call(relayPort, '/codex/v1/images/generations', { prompt: 'chat' })
+    assert.equal(chat.status, 502)
+    assert.match(chat.body, /without an image: Here is a thought instead/)
+    revoked.add(jwt('acct-1', serial - 1))
+    refreshStatus = 400
+    const expired = await call(relayPort, '/codex/v1/images/generations', { prompt: 'a fox' })
+    assert.equal(expired.status, 503)
+    assert.match(expired.body, /sudo mu-dsh codex login/)
+  })
+
+  it('draws images without [codex], and nothing without an image model', async () => {
+    const codex = memory.current.relay.codex!
+    signIn(Date.now() + 3600_000)
+    try {
+      memory.current.relay.codex = { ...codex, responses: false }
+      const responses = await call(relayPort, '/codex/v1/responses', request0)
+      assert.equal(responses.status, 404)
+      assert.match(responses.body, /offers no Codex models/)
+      assert.equal((await call(relayPort, '/codex/v1/images/generations', { prompt: 'a fox' })).status, 200)
+      memory.current.relay.codex = { ...codex, image_model: null }
+      const images = await call(relayPort, '/codex/v1/images/generations', { prompt: 'a fox' })
+      assert.equal(images.status, 404)
+      assert.match(images.body, /cannot generate images/)
+      assert.equal((await call(relayPort, '/codex/v1/responses', request0)).status, 200)
+    } finally {
+      memory.current.relay.codex = codex
+    }
   })
 
   it('has no Codex route unless configured', async () => {

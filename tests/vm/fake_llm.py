@@ -4,7 +4,8 @@
 Serves GET /v1/models and POST /v1/chat/completions (streaming and not),
 answering every chat request with a fixed reply; and stands in for the Codex
 backend at POST /backend-api/codex/responses, answering with a Codex-style
-Responses stream. Each request is recorded (path, Authorization header,
+Responses stream (or, for a request offering the image tool, a 1x1 PNG as the
+tool's result). Each request is recorded (path, Authorization header,
 model, and for Codex the account header and the request's Codex-relevant
 fields; for chat completions the messages and the tools' names) and can be
 read back from GET /requests.
@@ -26,6 +27,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 RECORDS: list[dict] = []
 RECORDS_LOCK = threading.Lock()
 SCRIPT: list[dict] = []  # turns POST /script queued, taken in order
+# A 1x1 PNG: what the fake Codex backend "draws" when a request offers the image tool.
+FAKE_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -187,6 +190,9 @@ class Handler(BaseHTTPRequestHandler):
             reasoning=body.get("reasoning"),
             store=body.get("store"),
             include=body.get("include"),
+            tools=body.get("tools"),
+            tool_choice=body.get("tool_choice"),
+            input=body.get("input") if any(t.get("type") == "image_generation" for t in body.get("tools") or []) else None,
         )
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
@@ -195,6 +201,17 @@ class Handler(BaseHTTPRequestHandler):
         def send(event: dict) -> None:
             self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
             self.wfile.flush()
+
+        if any(t.get("type") == "image_generation" for t in body.get("tools") or []):
+            # The image tool's call, as the real backend streams it.
+            call = {"type": "image_generation_call", "id": "ig_fake", "status": "completed", "revised_prompt": "FAKE_REVISED_PROMPT",
+                    "size": "1024x1024", "quality": "low", "background": "opaque", "output_format": "png", "result": FAKE_PNG}
+            send({"type": "response.created", "response": {"id": "resp_img", "status": "in_progress"}})
+            send({"type": "response.image_generation_call.completed", "output_index": 0, "item_id": "ig_fake"})
+            send({"type": "response.output_item.done", "output_index": 0, "item": call})
+            send({"type": "response.completed", "response": {"id": "resp_img", "status": "completed",
+                                                             "tool_usage": {"image_gen": {"total_tokens": 611}}}})
+            return
 
         item = {"type": "message", "id": "msg_fake", "role": "assistant", "status": "in_progress", "content": []}
         text = {"type": "output_text", "text": self.reply, "annotations": []}

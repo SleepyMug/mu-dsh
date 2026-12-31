@@ -95,7 +95,9 @@ max_tokens = 16384
 
 # Optional with [llm], required without: one ChatGPT account (a Plus/Pro/Business subscription) shared by
 # everyone through the relay, for OpenAI's Codex models. Sign in once with
-# `sudo mu-dsh codex login`; the relay keeps the sign-in fresh. Users' dsh
+# `sudo mu-dsh codex login`; the relay keeps the sign-in fresh. The sign-in
+# alone, even without this table, also gives every user image generation (the
+# generate-image skill); signing out takes it away. Users' dsh
 # lists these models as another provider, each with the thinking levels it
 # takes, from the installed dsh's own Codex catalog. Remove the table to stop.
 # [codex]

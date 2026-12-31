@@ -311,6 +311,14 @@ class CodexCatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(codexcatalog.CodexCatalogError, "no chat models"):
             codexcatalog.resolve(self.codex(), [])
 
+    def test_image_model_is_the_cheapest(self):
+        catalog = [{"id": "astra", "cost": 10}, {"id": "luna", "cost": 0.1}, {"id": "sol", "cost": 2}, {"id": "new", "cost": None}]
+        self.assertEqual(codexcatalog.image_model(["astra", "luna", "sol", "new"], catalog), "luna")
+        self.assertEqual(codexcatalog.image_model(["astra", "sol"], catalog), "sol", "only the route's models")
+        self.assertEqual(codexcatalog.image_model(["new", "gpt-7"], catalog), "new", "unpriced ones in order")
+        self.assertEqual(codexcatalog.image_model(["gpt-7", "sol"], catalog), "sol", "priced ones first")
+        self.assertIsNone(codexcatalog.image_model([], catalog))
+
     def fake_dsh(self, root: Path, exports: dict | None = None) -> Path:
         """dsh -> dsh-base -> dsh-llm-pi-ai -> pi-ai, laid out as npm installs them."""
         modules = root / "lib" / "node_modules" / "@deepseek-ai" / "dsh" / "node_modules"
@@ -328,7 +336,11 @@ class CodexCatalogTest(unittest.TestCase):
             "exports": exports if exports is not None else {".": {"import": "./index.js"}, "./providers/*": {"import": "./dist/providers/*.js"}},
         })
         (pi / "dist" / "providers").mkdir(parents=True)
-        models = {m["id"]: {**m, "api": "openai-codex-responses", "type": "chat"} for m in CODEX_CATALOG}
+        prices = {"gpt-5.6-sol": 4, "gpt-6.2-sol": 2}  # pi-ai's input price, per million tokens
+        models = {
+            m["id"]: {**m, "api": "openai-codex-responses", "type": "chat", **({"cost": {"input": prices[m["id"]]}} if m["id"] in prices else {})}
+            for m in CODEX_CATALOG
+        }
         (pi / "dist" / "providers" / "openai-codex.models.js").write_text(f"export const OPENAI_CODEX_MODELS = {json.dumps(models)}\n")
         return dsh
 
@@ -340,6 +352,7 @@ class CodexCatalogTest(unittest.TestCase):
             models = catalog.models(self.codex(), dsh, "node")
             self.assertEqual([m["id"] for m in models], ["gpt-5.6-sol", "gpt-6.2-sol", "plain"])
             self.assertEqual(models[0]["reasoningEfforts"]["off"], "none")
+            self.assertEqual([m["cost"] for m in catalog.read(dsh, "node")], [4, 2, None])
             shutil.rmtree(dsh / "node_modules" / "@earendil-works")
             self.assertEqual(catalog.read(dsh, "node")[1]["id"], "gpt-6.2-sol", "read once per install")
             with self.assertRaisesRegex(codexcatalog.CodexCatalogError, "pi-ai"):
@@ -495,6 +508,12 @@ class ManagedTest(unittest.TestCase):
             "id": "mu-dsh-skills", "name": "@deepseek-ai/dsh-skill-filesystem",
             "config": {"providerName": "mu-dsh-skills", "includeDefaultRoots": False, "bundledSkillDir": "/var/opt/mu-dsh/skills"},
         }]})
+        both = parse_yaml(managed.defaults_text(parse(), [], (), "/var/opt/mu-dsh/skills", "/b/skills"))
+        self.assertEqual(both[-2], with_skills[-1])
+        self.assertEqual(both[-1], {"insert": [{
+            "id": "mu-dsh-builtin-skills", "name": "@deepseek-ai/dsh-skill-filesystem",
+            "config": {"providerName": "mu-dsh-builtin-skills", "includeDefaultRoots": False, "bundledSkillDir": "/b/skills"},
+        }]})
         provider = parsed[0]["config"]["providers"]["mu-dsh"]
         self.assertEqual(provider["baseURL"], "http://127.0.0.1:8401/v1")
         self.assertEqual(provider["apiKeyEnv"], "MUDSH_LLM_KEY")
@@ -525,12 +544,12 @@ class ManagedTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_env_block_parses_like_node(self):
         env = (("HTTPS_PROXY", "http://u:p@proxy:3128"), ("X", 'a "b" #c $D'))
-        block = managed.env_block("mudsh-k", env)
+        block = managed.env_block("mudsh-k", env, "http://127.0.0.1:8401")
         out = subprocess.run(
             ["node", "-e", "process.stdout.write(JSON.stringify(require('node:util').parseEnv(require('fs').readFileSync(0,'utf8'))))"],
             input=block, capture_output=True, text=True, check=True,
         ).stdout
-        self.assertEqual(json.loads(out), {"MUDSH_LLM_KEY": "mudsh-k", **dict(env)})
+        self.assertEqual(json.loads(out), {"MUDSH_LLM_KEY": "mudsh-k", "MUDSH_RELAY_URL": "http://127.0.0.1:8401", **dict(env)})
 
     def test_yaml_quoting(self):
         value = [{"a: b": "x\n\"y\"", "n": None, "t": True, "e": [], "d": {}, "l": [1, "two", {"k": "v"}]}]
@@ -1121,6 +1140,26 @@ class SiteLayersTest(unittest.TestCase):
         for path in (self.root, bundle.parent, bundle, bundle / "package.json", bundle / "cordis.patch.yml"):
             self.assertTrue(os.stat(path).st_mode & 0o004, f"{path} must be world-readable")
 
+    def test_lists_the_shipped_skills_that_apply(self):
+        sites = SiteLayers(self.root, self.plugins, None, ROOT / "skills")
+        skills = self.root / "node_modules" / "mu-dsh-defaults" / "skills"
+        off = sites.write(parse())
+        self.assertFalse(skills.exists())
+        on = sites.write(parse(), (), ["generate-image"])
+        self.assertNotEqual(on.digest, off.digest, "listing it restarts every user's dsh")
+        script = (skills / "generate-image" / "generate-image.mjs").read_bytes()
+        self.assertEqual(script, (ROOT / "skills" / "generate-image" / "generate-image.mjs").read_bytes())
+        skill_md = (skills / "generate-image" / "SKILL.md").read_text()
+        self.assertIn('/opt/node/bin/node "<base directory>/generate-image.mjs"', skill_md, "with the configured node")
+        for name in ("SKILL.md", "generate-image.mjs"):
+            self.assertTrue(os.stat(skills / "generate-image" / name).st_mode & 0o004)
+        patch = parse_yaml((skills.parent / "cordis.patch.yml").read_text())
+        self.assertEqual(patch[-1]["insert"][0]["config"]["bundledSkillDir"], str(skills))
+        self.assertEqual(sites.write(parse()).digest, off.digest)
+        self.assertFalse(skills.exists(), "gone with the sign-in")
+        with self.assertRaisesRegex(SiteLayerError, "nope/SKILL.md is missing"):
+            sites.write(parse(), (), ["nope"])
+
     def test_installs_the_plugins_the_bundle_mounts(self):
         self.fake_plugin("extra", "@site/extra", "2.0.0")
         self.sites().write(parse())
@@ -1480,6 +1519,11 @@ class StateTest(unittest.TestCase):
         with_codex = state.render(parse(CONFIG + "\n[codex]\n"), users, "sec", "/s", status, "/var/lib/mu-dsh-gateway/codex.json")
         self.assertEqual(with_codex["relay"]["codex"], {
             "upstream": "https://chatgpt.com/backend-api", "credentials": "/var/lib/mu-dsh-gateway/codex.json",
+            "responses": True, "image_model": None,
+        })
+        images_only = state.render(parse(), users, "sec", "/s", status, "/g/codex.json", "gpt-6-luna")
+        self.assertEqual(images_only["relay"]["codex"], {
+            "upstream": "https://chatgpt.com/backend-api", "credentials": "/g/codex.json", "responses": False, "image_model": "gpt-6-luna",
         })
         with tempfile.TemporaryDirectory() as d:
             state_file = StateFile(Path(d) / "gateway.json")

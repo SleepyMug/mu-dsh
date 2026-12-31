@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 from control.config import CodexConfig
@@ -95,6 +96,15 @@ def resolve(codex: CodexConfig, catalog: list[dict]) -> list[dict]:
             f"codex.default_model {codex.default_model!r} is not a Codex model ({', '.join(m['id'] for m in models)})"
         )
     return models
+
+
+def image_model(route: Sequence[str], catalog: list[dict]) -> str | None:
+    """The model that draws images (gateway/src/images.ts): the cheapest of the
+    ``route``'s models by the catalog's input price, since all it does is call
+    the image tool; models the catalog does not price come last, in order."""
+    prices = {m["id"]: m["cost"] for m in catalog if isinstance(m.get("cost"), (int, float))}
+    ranked = sorted(enumerate(route), key=lambda pair: (pair[1] not in prices, prices.get(pair[1], 0), pair[0]))
+    return ranked[0][1] if ranked else None
 
 
 class CodexCatalog:

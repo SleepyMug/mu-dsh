@@ -17,6 +17,9 @@ class ConfigError(Exception):
     pass
 
 
+# The ChatGPT backend behind the shared sign-in, unless [codex] base_url says otherwise.
+CODEX_BASE_URL = "https://chatgpt.com/backend-api"
+
 @dataclass(frozen=True)
 class Listen:
     host: str
@@ -417,7 +420,7 @@ def _codex(c: object, llm: LlmConfig | None) -> CodexConfig:
     if default_model and models and default_model not in [m["id"] for m in models]:
         raise ConfigError(f"codex.default_model {default_model!r} is not one of codex.models")
     return CodexConfig(
-        base_url=_http_url(_str(c, "base_url", "codex", "https://chatgpt.com/backend-api"), "codex.base_url"),
+        base_url=_http_url(_str(c, "base_url", "codex", CODEX_BASE_URL), "codex.base_url"),
         provider_id=provider_id,
         display_name=_str(c, "display_name", "codex", "ChatGPT (Codex)"),
         default_model=default_model,

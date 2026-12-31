@@ -11,7 +11,7 @@ plane and the Node gateway. Format (version 1)::
       "session_secret": "...",
       "control_socket": "/run/mu-dsh/control.sock",
       "relay": {"listen_host", "listen_port", "upstream" (null without [llm]), "api_key",
-                "codex": {"upstream", "credentials"} or null,
+                "codex": {"upstream", "credentials", "responses", "image_model"} or null,
                 "deepseek": {"upstream", "api_key"} or null},
       "users": {
         "<name>": {"port", "llm_key", "enabled", "up", "token", "error", "mode"}
@@ -30,10 +30,13 @@ X-Forwarded-For the gateway believes.
 actions requested over ``control_socket`` (see controlserver.py), never
 through here.
 
-``relay.codex`` is set when ``[codex]`` is configured: the Codex backend, and
-the gateway's own file holding the shared ChatGPT sign-in, which
-``mu-dsh codex login`` writes as the gateway's user (codexauth.py) and the
-relay refreshes (gateway/src/codex.ts).
+``relay.codex`` is the Codex backend and the gateway's own file holding the
+shared ChatGPT sign-in, which ``mu-dsh codex login`` writes as the gateway's
+user (codexauth.py) and the relay refreshes (gateway/src/codex.ts).
+``responses`` says whether ``[codex]`` offers its models to users' dsh;
+``image_model`` is the Codex model that draws images on the sign-in
+(gateway/src/images.ts), or null when there is none. ``relay.codex`` is null
+when neither applies.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ import os
 import secrets
 from pathlib import Path
 
-from control.config import Config
+from control.config import CODEX_BASE_URL, Config
 from control.users import User
 
 
@@ -55,6 +58,7 @@ def render(
     control_socket: str,
     status: dict[str, dict],
     codex_credentials: str = "",
+    image_model: str | None = None,
 ) -> dict:
     """Build the gateway.json payload from configuration, users, and process status."""
     return {
@@ -76,7 +80,16 @@ def render(
             "listen_port": config.relay.listen.port,
             "upstream": config.llm.base_url if config.llm else None,
             "api_key": config.llm.api_key if config.llm else "",
-            "codex": {"upstream": config.codex.base_url, "credentials": codex_credentials} if config.codex else None,
+            "codex": (
+                {
+                    "upstream": config.codex.base_url if config.codex else CODEX_BASE_URL,
+                    "credentials": codex_credentials,
+                    "responses": config.codex is not None,
+                    "image_model": image_model,
+                }
+                if config.codex or image_model
+                else None
+            ),
             "deepseek": (
                 {"upstream": config.deepseek.base_url, "api_key": config.deepseek.api_key} if config.deepseek else None
             ),

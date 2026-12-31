@@ -88,7 +88,7 @@ fi
 # --- code: /opt/mu-dsh -----------------------------------------------------------
 say "installing code into $PREFIX"
 install -d -m 0755 "$PREFIX" "$PREFIX/gateway"
-rm -rf "$PREFIX/bin" "$PREFIX/control" "$PREFIX/gateway/src" "$PREFIX/plugins"
+rm -rf "$PREFIX/bin" "$PREFIX/control" "$PREFIX/gateway/src" "$PREFIX/plugins" "$PREFIX/skills"
 cp -R "$SRC/control" "$PREFIX/control"
 cp -R "$SRC/gateway/src" "$PREFIX/gateway/src"
 cp "$SRC/gateway/package.json" "$PREFIX/gateway/package.json"
@@ -102,6 +102,9 @@ for dir in "$SRC"/plugins/*/; do
     cp "${dir}package.json" "$target/package.json"
     cp -R "${dir}lib" "$target/lib"
 done
+# The skills mu-dsh ships; the daemon lists those that apply (generate-image
+# while there is a ChatGPT sign-in) in every user's dsh.
+cp -R "$SRC/skills" "$PREFIX/skills"
 cp "$SRC/README.md" "$PREFIX/README.md" 2>/dev/null || true
 install -d -m 0755 "$PREFIX/bin"
 cat > "$PREFIX/bin/mu-dsh" <<EOF
