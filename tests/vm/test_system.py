@@ -318,6 +318,12 @@ class SystemTest(unittest.TestCase):
 
         return wait_until(check, timeout=timeout, what=what)
 
+    @staticmethod
+    def reaches(b: "Browser", user: str) -> None:
+        """The browser gets the user's dsh through the gateway, once its poll (every 0.5s)
+        has seen what gateway.json says now; a restart answers "Starting" until then."""
+        wait_until(lambda: b.get(f"/u/{user}/").status == 200, timeout=10, interval=0.5, what=f"{user}'s dsh through the gateway")
+
     def wait_up(self, *users: str, timeout: float = 180) -> dict:
         return self.wait_state(
             lambda s: all(s["users"].get(u, {}).get("up") for u in users), f"{', '.join(users)} up", timeout
@@ -905,7 +911,7 @@ class SystemTest(unittest.TestCase):
         self.assertNotEqual(self.dsh_pid(20000), old_pid)
         self.assertTrue(state["users"]["bob"]["up"])
         # The existing browser's dsh cookie survives the restart (secret persisted in ~/.dsh).
-        self.assertEqual(b.get("/u/alice/").status, 200)
+        self.reaches(b, "alice")
         # A new browser goes through the new token.
         self.signed_in("alice")
 
@@ -976,8 +982,7 @@ class SystemTest(unittest.TestCase):
         self.workspace(b, "restart")
         self.wait_state(lambda s: s["users"]["alice"]["up"] and s["users"]["alice"]["token"] != old_token, "alice restarted")
         self.assertNotEqual(self.dsh_pid(20000), old_pid)
-        # The browser stays signed in to dsh (once the gateway's poll has seen the restart).
-        wait_until(lambda: b.get("/u/alice/").status == 200, timeout=10, interval=0.5, what="alice's dsh through the gateway")
+        self.reaches(b, "alice")  # the browser stays signed in to dsh
 
         patch = "/home/alice/.dsh/profiles/web/cordis.patch.yml"
         self.sh(f"runuser -u alice -- tee {patch} >/dev/null", input=OVERRIDE_DEFAULT_MODEL)
